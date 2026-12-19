@@ -5,17 +5,21 @@
 //! dropped content. It holds no app policy — wording such as
 //! "unredacted" or "approximate" belongs to the consuming app.
 //!
-//! L1 scope: native text-layer PDF and DOCX conversion. Images and
-//! scanned PDFs are reported as [`ConvertError::Unsupported`] until the
-//! `ocr` feature lands (L2). No network access, no model downloads:
-//! callers supply OCR models when that feature exists.
+//! L1 scope: native text-layer PDF and DOCX conversion. The `ocr`
+//! feature adds scanned-PDF and PNG/JPEG support with caller-supplied
+//! model paths; without it those inputs are reported as
+//! [`ConvertError::Unsupported`]. No network access, no model downloads.
 
 #![forbid(unsafe_code)]
 
 mod docx;
+#[cfg(feature = "ocr")]
+mod ocr;
 mod pdf;
 
 pub use docx::docx_limits;
+#[cfg(feature = "ocr")]
+pub use ocr::{MIN_OCR_PIXEL_AREA, OcrConfig, convert_with_ocr};
 pub use pdf::pdf_options;
 
 use std::fmt;
@@ -133,7 +137,7 @@ impl std::error::Error for ConvertError {}
 
 /// Detect the format from magic bytes. A `kind_hint` that disagrees with
 /// the magic bytes is an error, not silently overridden.
-fn detect(input: &[u8], kind_hint: Option<Kind>) -> Result<Kind, ConvertError> {
+pub(crate) fn detect(input: &[u8], kind_hint: Option<Kind>) -> Result<Kind, ConvertError> {
     let detected = if input.starts_with(b"%PDF-") {
         Some(Kind::Pdf)
     } else if input.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
@@ -159,13 +163,8 @@ fn detect(input: &[u8], kind_hint: Option<Kind>) -> Result<Kind, ConvertError> {
     }
 }
 
-/// Convert one document. `input` is the whole file; `kind_hint` is
-/// optional and must agree with the magic bytes when given.
-pub fn convert(
-    input: &[u8],
-    kind_hint: Option<Kind>,
-    opts: &Options,
-) -> Result<Conversion, ConvertError> {
+/// Bounds checks shared by every entry point, applied before parsing.
+pub(crate) fn check_input(input: &[u8], opts: &Options) -> Result<(), ConvertError> {
     if input.is_empty() {
         return Err(ConvertError::Unsupported {
             reason: "empty input".to_owned(),
@@ -180,6 +179,17 @@ pub fn convert(
             ),
         });
     }
+    Ok(())
+}
+
+/// Convert one document. `input` is the whole file; `kind_hint` is
+/// optional and must agree with the magic bytes when given.
+pub fn convert(
+    input: &[u8],
+    kind_hint: Option<Kind>,
+    opts: &Options,
+) -> Result<Conversion, ConvertError> {
+    check_input(input, opts)?;
     match detect(input, kind_hint)? {
         Kind::Pdf => pdf::convert_pdf(input, opts),
         Kind::Docx => docx::convert_docx(input, opts),

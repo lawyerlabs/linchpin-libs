@@ -1,0 +1,33 @@
+# NOTICE
+
+`lawyerlabs/linchpin-libs`
+
+Licensed under either of Apache-2.0 (`LICENSE-APACHE`) or MIT (`LICENSE-MIT`),
+at your option.
+
+## Third-party crates
+
+This workspace links third-party Rust crates. The full list, with version,
+licence and source URL for each, is kept in
+[`crates/doc-convert/ATTRIBUTION.md`](crates/doc-convert/ATTRIBUTION.md).
+Every crate in that list is under a permissive licence (MIT, Apache-2.0, BSD,
+Zlib, 0BSD, Unlicense or CC0-1.0, or a compound expression combining only
+these). No GPL, LGPL or AGPL crate is used.
+
+Direct dependencies of `doc-convert`:
+
+| Crate | Version | Licence | Source |
+|---|---|---|---|
+| `office_oxide` | 0.1.17 | MIT OR Apache-2.0 | https://github.com/yfedoseev/office_oxide |
+| `pdf_oxide` | 0.3.78 | MIT OR Apache-2.0 | https://github.com/yfedoseev/pdf_oxide |
+| `image` | 0.25.10 | MIT OR Apache-2.0 | https://github.com/image-rs/image |
+
+`pdf_oxide`'s optional `ocr-tract` backend pulls in `tract-onnx` 0.22.7 /
+`tract-core` 0.22.7 (MIT OR Apache-2.0, https://github.com/snipsco/tract) and
+their transitive crates; see `ATTRIBUTION.md`.
+
+## OCR models
+
+OCR models are **not** distributed with this repository. When OCR is used, the
+caller supplies the detection model, recognition model and dictionary as file
+paths; nothing is downloaded at build or run time.

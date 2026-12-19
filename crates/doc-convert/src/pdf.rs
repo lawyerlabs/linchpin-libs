@@ -25,6 +25,44 @@ pub fn pdf_options() -> ConversionOptions {
     }
 }
 
+/// Extract one page from the native text layer: its rendered Markdown and
+/// its non-empty text regions. Shared by the L1 path and the OCR path (a
+/// page with a text layer is never OCR'd).
+pub(crate) fn native_page(doc: &PdfDocument, index: usize) -> Result<(Page, String), ConvertError> {
+    let markdown = doc
+        .to_markdown(index, &pdf_options())
+        .map_err(|e| ConvertError::Engine(e.to_string()))?;
+    let lines = doc
+        .extract_text_lines(index)
+        .map_err(|e| ConvertError::Engine(e.to_string()))?;
+
+    let regions: Vec<Region> = lines
+        .into_iter()
+        .filter(|line| !line.text.trim().is_empty())
+        .map(|line| Region {
+            text: line.text,
+            bbox: Some(Bbox {
+                x: line.bbox.x,
+                y: line.bbox.y,
+                width: line.bbox.width,
+                height: line.bbox.height,
+            }),
+            provenance: Provenance::NativeText,
+            confidence: None,
+        })
+        .collect();
+
+    let page = Page {
+        index,
+        width: None,
+        height: None,
+        regions,
+        provenance: Provenance::NativeText,
+        confidence: None,
+    };
+    Ok((page, markdown))
+}
+
 pub fn convert_pdf(input: &[u8], opts: &Options) -> Result<Conversion, ConvertError> {
     let doc =
         PdfDocument::from_bytes(input.to_vec()).map_err(|e| ConvertError::Engine(e.to_string()))?;
@@ -48,30 +86,9 @@ pub fn convert_pdf(input: &[u8], opts: &Options) -> Result<Conversion, ConvertEr
     let mut any_text = false;
 
     for index in 0..page_count {
-        let markdown = doc
-            .to_markdown(index, &pdf_options())
-            .map_err(|e| ConvertError::Engine(e.to_string()))?;
-        let lines = doc
-            .extract_text_lines(index)
-            .map_err(|e| ConvertError::Engine(e.to_string()))?;
+        let (page, markdown) = native_page(&doc, index)?;
 
-        let regions: Vec<Region> = lines
-            .into_iter()
-            .filter(|line| !line.text.trim().is_empty())
-            .map(|line| Region {
-                text: line.text,
-                bbox: Some(Bbox {
-                    x: line.bbox.x,
-                    y: line.bbox.y,
-                    width: line.bbox.width,
-                    height: line.bbox.height,
-                }),
-                provenance: Provenance::NativeText,
-                confidence: None,
-            })
-            .collect();
-
-        if markdown.trim().is_empty() && regions.is_empty() {
+        if markdown.trim().is_empty() && page.regions.is_empty() {
             dropped.push(Note {
                 page: Some(index),
                 message: "page has no extractable text layer".to_owned(),
@@ -83,14 +100,7 @@ pub fn convert_pdf(input: &[u8], opts: &Options) -> Result<Conversion, ConvertEr
         if !markdown.trim().is_empty() {
             markdown_pages.push(markdown);
         }
-        pages.push(Page {
-            index,
-            width: None,
-            height: None,
-            regions,
-            provenance: Provenance::NativeText,
-            confidence: None,
-        });
+        pages.push(page);
     }
 
     if !any_text {
