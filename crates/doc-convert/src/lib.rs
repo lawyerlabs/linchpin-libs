@@ -1,0 +1,190 @@
+//! Offline conversion of one PDF or DOCX file to Markdown, plus a
+//! structured layout view (pages and text regions with bounding boxes).
+//!
+//! The crate reports facts only: provenance, confidence and notes about
+//! dropped content. It holds no app policy — wording such as
+//! "unredacted" or "approximate" belongs to the consuming app.
+//!
+//! L1 scope: native text-layer PDF and DOCX conversion. Images and
+//! scanned PDFs are reported as [`ConvertError::Unsupported`] until the
+//! `ocr` feature lands (L2). No network access, no model downloads:
+//! callers supply OCR models when that feature exists.
+
+#![forbid(unsafe_code)]
+
+mod docx;
+mod pdf;
+
+pub use docx::docx_limits;
+pub use pdf::pdf_options;
+
+use std::fmt;
+
+/// Input format, detected from magic bytes rather than file extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Pdf,
+    Docx,
+    Png,
+    Jpeg,
+}
+
+/// Where a page's text came from. OCR variants arrive with L2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provenance {
+    /// Extracted from the document's native text layer.
+    NativeText,
+    /// Recognised by OCR (L2 only).
+    Ocr,
+    /// Extraction fell back after OCR produced nothing (L2 only).
+    Fallback,
+}
+
+/// A rectangular region of a page, in page points (PDF) or pixels (images).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bbox {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// One run of text on a page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Region {
+    pub text: String,
+    pub bbox: Option<Bbox>,
+    pub provenance: Provenance,
+    /// Mean recognition confidence; only set for OCR provenance.
+    pub confidence: Option<f32>,
+}
+
+/// One page of the converted document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    pub index: usize,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub regions: Vec<Region>,
+    pub provenance: Provenance,
+    pub confidence: Option<f32>,
+}
+
+/// A fact about content that was not converted (empty page, dropped
+/// region). Never hidden: callers surface these to the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub page: Option<usize>,
+    pub message: String,
+}
+
+/// Result of a successful conversion. An empty document is never a
+/// success: conversion with no extractable text is an error instead.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conversion {
+    pub kind: Kind,
+    pub markdown: String,
+    pub pages: Vec<Page>,
+    pub dropped: Vec<Note>,
+}
+
+/// Conversion bounds. Defaults are sized for a single firm document,
+/// not for archives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    pub max_input_bytes: usize,
+    pub max_pages: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            max_input_bytes: 32 << 20,
+            max_pages: 200,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ConvertError {
+    /// The input is a known kind we cannot convert yet, or has no
+    /// extractable text. `reason` is plain-language and safe to show.
+    Unsupported { reason: String },
+    /// An input, page or output bound was exceeded.
+    LimitExceeded { what: String },
+    /// The bytes are not a well-formed document of the detected kind.
+    Malformed(String),
+    /// The underlying parser failed.
+    Engine(String),
+}
+
+impl fmt::Display for ConvertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported { reason } => write!(f, "unsupported: {reason}"),
+            Self::LimitExceeded { what } => write!(f, "limit exceeded: {what}"),
+            Self::Malformed(msg) => write!(f, "malformed input: {msg}"),
+            Self::Engine(msg) => write!(f, "conversion engine error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ConvertError {}
+
+/// Detect the format from magic bytes. A `kind_hint` that disagrees with
+/// the magic bytes is an error, not silently overridden.
+fn detect(input: &[u8], kind_hint: Option<Kind>) -> Result<Kind, ConvertError> {
+    let detected = if input.starts_with(b"%PDF-") {
+        Some(Kind::Pdf)
+    } else if input.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some(Kind::Png)
+    } else if input.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(Kind::Jpeg)
+    } else if input.starts_with(b"PK\x03\x04") {
+        Some(Kind::Docx)
+    } else {
+        None
+    };
+    match (detected, kind_hint) {
+        (Some(kind), Some(hint)) if kind != hint => Err(ConvertError::Malformed(format!(
+            "magic bytes indicate {kind:?} but hint said {hint:?}"
+        ))),
+        (Some(kind), _) => Ok(kind),
+        (None, Some(hint)) => Err(ConvertError::Malformed(format!(
+            "no recognised magic bytes for hinted {hint:?}"
+        ))),
+        (None, None) => Err(ConvertError::Unsupported {
+            reason: "unrecognised file format".to_owned(),
+        }),
+    }
+}
+
+/// Convert one document. `input` is the whole file; `kind_hint` is
+/// optional and must agree with the magic bytes when given.
+pub fn convert(
+    input: &[u8],
+    kind_hint: Option<Kind>,
+    opts: &Options,
+) -> Result<Conversion, ConvertError> {
+    if input.is_empty() {
+        return Err(ConvertError::Unsupported {
+            reason: "empty input".to_owned(),
+        });
+    }
+    if input.len() > opts.max_input_bytes {
+        return Err(ConvertError::LimitExceeded {
+            what: format!(
+                "input of {} bytes exceeds max_input_bytes {}",
+                input.len(),
+                opts.max_input_bytes
+            ),
+        });
+    }
+    match detect(input, kind_hint)? {
+        Kind::Pdf => pdf::convert_pdf(input, opts),
+        Kind::Docx => docx::convert_docx(input, opts),
+        Kind::Png | Kind::Jpeg => Err(ConvertError::Unsupported {
+            reason: "image input requires OCR, which is not available in this build".to_owned(),
+        }),
+    }
+}

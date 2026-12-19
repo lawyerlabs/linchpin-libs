@@ -10,3 +10,9 @@ rust-version = "1.95"
 repository = "https://github.com/lawyerlabs/linchpin-libs"
 
 [workspace.dependencies]
+# Pinned: pdf_oxide 0.3.78 (MSRV 1.88) and office_oxide 0.1.17 (MSRV 1.88).
+# default-features = false for both: pdf_oxide defaults pull legacy-crypto
+# and other features doc-convert does not need; office_oxide defaults are
+# empty and its default-password feature stays off.
+pdf_oxide = { version = "=0.3.78", default-features = false }
+office_oxide = { version = "=0.1.17", default-features = false }
