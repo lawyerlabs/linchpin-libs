@@ -1,0 +1,10 @@
+[package]
+name = "linchpin-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Fail-closed guard pipeline for Linchpin AI requests: stages inspect, redact or refuse before a model call."
+
+[dependencies]

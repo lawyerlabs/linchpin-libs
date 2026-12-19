@@ -1,0 +1,16 @@
+[package]
+name = "doc-convert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Offline PDF and DOCX to Markdown conversion with layout regions. No network, no app policy."
+
+[dependencies]
+pdf_oxide = { workspace = true }
+office_oxide = { workspace = true }
+
+[features]
+# L2: OCR via pdf_oxide's pure-Rust tract backend. Not enabled in L1.
+ocr = ["pdf_oxide/ocr-tract"]
