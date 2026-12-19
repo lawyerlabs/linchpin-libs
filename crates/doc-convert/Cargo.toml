@@ -10,7 +10,9 @@ description = "Offline PDF and DOCX to Markdown conversion with layout regions. 
 [dependencies]
 pdf_oxide = { workspace = true }
 office_oxide = { workspace = true }
+image = { workspace = true, optional = true, features = ["png", "jpeg"] }
 
 [features]
-# L2: OCR via pdf_oxide's pure-Rust tract backend. Not enabled in L1.
-ocr = ["pdf_oxide/ocr-tract"]
+# L2: OCR via pdf_oxide's pure-Rust tract backend. Models are supplied by
+# the caller as file paths; this crate never downloads anything.
+ocr = ["pdf_oxide/ocr-tract", "dep:image"]

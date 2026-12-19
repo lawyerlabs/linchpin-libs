@@ -49,9 +49,12 @@ jobs:
         with:
           target: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
-      # Default features only. Optional heavy features (e.g. OCR) are
-      # added here once a Windows build of their native deps is proven.
+      # Default features only, plus the pure-Rust `ocr` feature for
+      # doc-convert. Model files are supplied by the caller at run time and
+      # are not needed to compile.
       - name: Check
         run: cargo check --workspace --locked
+      - name: Check (doc-convert, ocr)
+        run: cargo check -p doc-convert --features ocr --locked
       - name: Test
         run: cargo test --workspace --locked

@@ -163,3 +163,169 @@ fn hint_mismatch_is_malformed() {
     let err = convert(&fixture("text.pdf"), Some(Kind::Docx), &defaults()).expect_err("hint");
     assert!(matches!(err, ConvertError::Malformed(_)), "got {err}");
 }
+
+// ---------------------------------------------------------------------------
+// L2: OCR (feature `ocr`). Skips gracefully when the provisioned models or
+// the synthetic OCR fixtures are absent, printing the reason rather than
+// failing. Regenerate fixtures with tests/fixtures/make_ocr_fixtures.py.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "ocr")]
+mod ocr {
+    use super::*;
+    use doc_convert::{OcrConfig, convert_with_ocr};
+
+    fn models_dir() -> std::path::PathBuf {
+        std::env::var_os("DOC_CONVERT_OCR_MODELS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| {
+                        std::path::PathBuf::from(home)
+                            .join(".cache/linchpin-apps/ocr-models/monkt-ppocr-en")
+                    })
+                    .unwrap_or_default()
+            })
+    }
+
+    /// The provisioned model set, or `None` (with a printed reason) when
+    /// any of the three files is missing.
+    fn models() -> Option<OcrConfig> {
+        let dir = models_dir();
+        let det = dir.join("ch_PP-OCRv3_det.onnx");
+        let rec = dir.join("en_PP-OCRv5_mobile_rec.onnx");
+        let dict = dir.join("en_PP-OCRv5_dict.txt");
+        for path in [&det, &rec, &dict] {
+            if !path.exists() {
+                eprintln!("skipping OCR test: model not found at {}", path.display());
+                return None;
+            }
+        }
+        Some(OcrConfig {
+            det_model: Some(det),
+            rec_model: Some(rec),
+            dict: Some(dict),
+        })
+    }
+
+    /// A generated OCR fixture, or `None` (with a printed reason) when
+    /// `tests/fixtures/out` has not been produced.
+    fn ocr_fixture(name: &str) -> Option<Vec<u8>> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/out")
+            .join(name);
+        match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                eprintln!(
+                    "skipping OCR test: fixture {} unreadable ({e}); \
+                     regenerate with tests/fixtures/make_ocr_fixtures.py",
+                    path.display()
+                );
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn scanned_pdf_is_ocrd() {
+        let Some(cfg) = models() else { return };
+        let Some(bytes) = ocr_fixture("scan.pdf") else {
+            return;
+        };
+        let out = convert_with_ocr(&bytes, None, &defaults(), &cfg).expect("scan.pdf OCR");
+        assert_eq!(out.kind, Kind::Pdf);
+        assert_eq!(out.pages[0].provenance, doc_convert::Provenance::Ocr);
+        assert!(!out.markdown.trim().is_empty());
+        // Reading order: the heading precedes the consideration clause.
+        let pos = |needle: &str| {
+            out.markdown
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle:?} in:\n{}", out.markdown))
+        };
+        assert!(pos("SAMPLE") < pos("Consideration"));
+    }
+
+    #[test]
+    fn two_tile_page_recognises_both_tiles() {
+        let Some(cfg) = models() else { return };
+        let Some(bytes) = ocr_fixture("tiled.pdf") else {
+            return;
+        };
+        let out = convert_with_ocr(&bytes, None, &defaults(), &cfg).expect("tiled.pdf OCR");
+        assert_eq!(out.pages[0].provenance, doc_convert::Provenance::Ocr);
+        // Both halves carry distinct text; each must be recognised.
+        for needle in ["Holdings", "terminated"] {
+            assert!(
+                out.markdown.contains(needle),
+                "missing {needle:?} (a tile was not OCR'd) in:\n{}",
+                out.markdown
+            );
+        }
+    }
+
+    #[test]
+    fn png_input_is_ocrd() {
+        let Some(cfg) = models() else { return };
+        let Some(bytes) = ocr_fixture("invoice.png") else {
+            return;
+        };
+        let out = convert_with_ocr(&bytes, None, &defaults(), &cfg).expect("invoice.png OCR");
+        assert_eq!(out.kind, Kind::Png);
+        assert_eq!(out.pages[0].provenance, doc_convert::Provenance::Ocr);
+        assert!(!out.markdown.trim().is_empty());
+    }
+
+    #[test]
+    fn text_layer_pdf_is_never_ocrd() {
+        // A bogus model set: if the text page were routed to OCR, loading
+        // the models would fail. Success with NativeText proves it was not.
+        let bogus = |name: &str| Some(std::path::PathBuf::from(format!("/nonexistent/{name}")));
+        let cfg = OcrConfig {
+            det_model: bogus("det.onnx"),
+            rec_model: bogus("rec.onnx"),
+            dict: bogus("dict.txt"),
+        };
+        let out =
+            convert_with_ocr(&fixture("text.pdf"), None, &defaults(), &cfg).expect("text.pdf");
+        assert!(
+            out.pages
+                .iter()
+                .all(|p| p.provenance == doc_convert::Provenance::NativeText),
+            "a text-layer page must stay native"
+        );
+    }
+
+    #[test]
+    fn tiny_image_is_skipped_not_ocrd() {
+        let Some(cfg) = models() else { return };
+        let Some(bytes) = ocr_fixture("tiny.pdf") else {
+            return;
+        };
+        let out = convert_with_ocr(&bytes, None, &defaults(), &cfg).expect("tiny.pdf OCR");
+        assert!(
+            out.dropped
+                .iter()
+                .any(|n| n.message.contains("below the OCR minimum area")),
+            "expected a skip note, got {:?}",
+            out.dropped
+        );
+        assert!(
+            !out.markdown.contains("ACMELOGO"),
+            "the tiny logo must not be OCR'd, got:\n{}",
+            out.markdown
+        );
+    }
+
+    #[test]
+    fn ocr_without_model_paths_is_unsupported() {
+        // Needs only the fixture, never the models: the default config sets
+        // no paths, so a scanned page must fail with Unsupported.
+        let Some(bytes) = ocr_fixture("scan.pdf") else {
+            return;
+        };
+        let err = convert_with_ocr(&bytes, None, &defaults(), &OcrConfig::default())
+            .expect_err("no models");
+        assert!(matches!(err, ConvertError::Unsupported { .. }), "got {err}");
+    }
+}
