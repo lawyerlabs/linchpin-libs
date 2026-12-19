@@ -3,3 +3,6 @@
 /.claude/
 /.cursor/
 .DS_Store
+
+# Generated OCR test fixtures (synthetic; regenerate with make_ocr_fixtures.py).
+crates/doc-convert/tests/fixtures/out/

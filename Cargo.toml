@@ -16,3 +16,7 @@ repository = "https://github.com/lawyerlabs/linchpin-libs"
 # empty and its default-password feature stays off.
 pdf_oxide = { version = "=0.3.78", default-features = false }
 office_oxide = { version = "=0.1.17", default-features = false }
+# Decoding for PNG/JPEG input when the `ocr` feature is on. Pinned to the
+# same 0.25.10 pdf_oxide already resolves; only the png and jpeg decoders
+# are enabled (see crates/doc-convert/Cargo.toml).
+image = { version = "=0.25.10", default-features = false }
