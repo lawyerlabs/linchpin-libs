@@ -6,6 +6,8 @@ pub enum Role {
     System,
     User,
     Assistant,
+    /// Untrusted output from a tool the caller executed.
+    Tool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
