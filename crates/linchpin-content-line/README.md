@@ -3,7 +3,9 @@
 Syntax-level parser for iCalendar (RFC 5545 §3.1–3.2) and vCard
 (RFC 6350 §3.2) content lines. Handles CRLF physical lines, folding,
 `group.name` prefixes, parameters (including quoted values), and raw
-values, reporting 1-based physical line ranges. No decoding, no
+values, reporting 1-based physical line ranges. Parameter values stay
+raw because iCalendar and vCard do not give commas identical meanings.
+No decoding, no
 component/property semantics, no I/O, no dependencies. Malformed
 syntax is rejected with a typed error; hostile input is bounded by
 `Limits`. Licensed MIT OR Apache-2.0.
