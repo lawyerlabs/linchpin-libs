@@ -20,3 +20,7 @@ office_oxide = { version = "=0.1.17", default-features = false }
 # same 0.25.10 pdf_oxide already resolves; only the png and jpeg decoders
 # are enabled (see crates/doc-convert/Cargo.toml).
 image = { version = "=0.25.10", default-features = false }
+# MIT-licensed CFB reader/writer (public API only); pinned, no default features.
+cfb = { version = "=0.17.0", default-features = false }
+# SHA-256 of the complete original bytes, for evidence locators.
+sha2 = { version = "=0.11.3", default-features = false }

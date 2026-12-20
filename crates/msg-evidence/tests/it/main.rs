@@ -1,0 +1,452 @@
+use cfb::CompoundFile;
+use msg_evidence::{
+    EntryKind, EvidenceError, Limits, checked_stream_slice, inventory, resolve_occurrence, verify,
+};
+use std::io::{Cursor, Write};
+
+fn fixed_entry(tag: u32, value: [u8; 8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&tag.to_le_bytes());
+    v.extend_from_slice(&6u32.to_le_bytes());
+    v.extend_from_slice(&value);
+    v
+}
+fn var_entry(tag: u32, size: u32) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&tag.to_le_bytes());
+    v.extend_from_slice(&6u32.to_le_bytes());
+    v.extend_from_slice(&size.to_le_bytes());
+    v.extend_from_slice(&[0; 4]);
+    v
+}
+fn put(comp: &mut CompoundFile<Cursor<Vec<u8>>>, path: &str, bytes: &[u8]) {
+    comp.create_stream(path).unwrap().write_all(bytes).unwrap();
+}
+
+/// Synthetic .msg: root subject (001F) + fixed importance (0039/0003),
+/// one recipient with a fixed entry, one attachment with 0102 data.
+fn fixture() -> Vec<u8> {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    let subject: Vec<u8> = "Hi\u{0}"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut root_props = vec![0u8; 32];
+    root_props.extend_from_slice(&var_entry(0x0037_001F, subject.len() as u32 + 2));
+    let mut val = [0u8; 8];
+    val[..4].copy_from_slice(&2u32.to_le_bytes());
+    root_props.extend_from_slice(&fixed_entry(0x0039_0003, val));
+    put(&mut comp, "/__properties_version1.0", &root_props);
+    put(&mut comp, "/__substg1.0_0037001F", &subject);
+    comp.create_storage("/__recip_version1.0_#00000000")
+        .unwrap();
+    let mut recip_props = vec![0u8; 8];
+    let mut rval = [0u8; 8];
+    rval[..4].copy_from_slice(&1u32.to_le_bytes());
+    recip_props.extend_from_slice(&fixed_entry(0x0065_0003, rval));
+    put(
+        &mut comp,
+        "/__recip_version1.0_#00000000/__properties_version1.0",
+        &recip_props,
+    );
+    comp.create_storage("/__attach_version1.0_#00000000")
+        .unwrap();
+    let mut attach_props = vec![0u8; 8];
+    attach_props.extend_from_slice(&var_entry(0x3701_0102, 3));
+    put(
+        &mut comp,
+        "/__attach_version1.0_#00000000/__properties_version1.0",
+        &attach_props,
+    );
+    put(
+        &mut comp,
+        "/__attach_version1.0_#00000000/__substg1.0_37010102",
+        b"abc",
+    );
+    comp.into_inner().into_inner()
+}
+
+#[test]
+fn inventory_and_verify_roundtrip() {
+    let bytes = fixture();
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    assert_eq!(inv.input_len, bytes.len());
+    assert_eq!(inv.file_sha256.len(), 64);
+    // Walk order preserved; duplicates not collapsed: 4 occurrences.
+    assert_eq!(inv.occurrences.len(), 4);
+    let subj = inv
+        .occurrences
+        .iter()
+        .find(|o| o.property_id == 0x0037)
+        .unwrap();
+    assert_eq!(subj.property_type, 0x001F);
+    assert_eq!(subj.owner, "/");
+    assert_eq!(subj.locator.stream_path, "/__substg1.0_0037001F");
+    assert_eq!(subj.locator.offset, 0);
+    assert_eq!(subj.declared_size, Some(8)); // Raw synthetic entry field.
+    assert_eq!(subj.stream_len, Some(6));
+    let fixed = inv
+        .occurrences
+        .iter()
+        .find(|o| o.property_id == 0x0039)
+        .unwrap();
+    assert_eq!(fixed.locator.len, 8);
+    assert_eq!(fixed.locator.offset, 32 + 16 + 8); // header + first entry + value field
+    let recip = inv
+        .occurrences
+        .iter()
+        .find(|o| o.owner.contains("__recip"))
+        .unwrap();
+    assert_eq!(recip.property_id, 0x0065);
+    let attach = inv
+        .occurrences
+        .iter()
+        .find(|o| o.property_id == 0x3701)
+        .unwrap();
+    assert_eq!(attach.locator.len, 3);
+    assert!(
+        inv.entries
+            .iter()
+            .any(|e| e.path == "/__attach_version1.0_#00000000" && e.kind == EntryKind::Storage)
+    );
+    let report = verify(&bytes, &inv, &Limits::default());
+    assert!(report.hash_matches);
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(report.occurrences_checked, 4);
+}
+
+#[test]
+fn verify_rejects_tampered_bytes() {
+    let mut bytes = fixture();
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    bytes[100] ^= 0xFF; // any change breaks the whole-file hash
+    let report = verify(&bytes, &inv, &Limits::default());
+    assert!(!report.hash_matches);
+    assert!(!report.failures.is_empty());
+}
+
+#[test]
+fn bounds_checked_before_parsing() {
+    let bytes = fixture();
+    assert!(
+        inventory(
+            &bytes,
+            &Limits {
+                max_input_bytes: 10,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        inventory(
+            &bytes,
+            &Limits {
+                max_entries: 1,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(inventory(b"not a compound file", &Limits::default()).is_err());
+}
+
+#[test]
+fn non_multiple_property_stream_is_malformed() {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    put(&mut comp, "/__properties_version1.0", &[0u8; 33]);
+    let bytes = comp.into_inner().into_inner();
+    assert!(inventory(&bytes, &Limits::default()).is_err());
+}
+
+#[test]
+fn verify_rejects_forged_metadata() {
+    let bytes = fixture();
+    let mut inv = inventory(&bytes, &Limits::default()).unwrap();
+    inv.occurrences[0].declared_size = Some(9999);
+    inv.occurrences[0].flags = 0xDEAD_BEEF;
+    inv.occurrences[0].locator.len = 0;
+    let report = verify(&bytes, &inv, &Limits::default());
+    assert!(!report.failures.is_empty());
+    let mut inv2 = inventory(&bytes, &Limits::default()).unwrap();
+    inv2.entries.clear();
+    assert!(
+        !verify(&bytes, &inv2, &Limits::default())
+            .failures
+            .is_empty()
+    );
+}
+
+#[test]
+fn overflow_locators_and_unbounded_limits_rejected() {
+    let bytes = fixture();
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    // Forged overflow locator: regeneration comparison rejects it, no panic.
+    let mut forged = inv.clone();
+    forged.occurrences[0].locator.offset = u64::MAX;
+    forged.occurrences[0].locator.len = 2;
+    assert!(
+        !verify(&bytes, &forged, &Limits::default())
+            .failures
+            .is_empty()
+    );
+    // Zero-length / overflowing slice resolver.
+    assert!(
+        checked_stream_slice(
+            &bytes,
+            &inv.file_sha256,
+            &Limits::default(),
+            "/__substg1.0_0037001F",
+            u64::MAX,
+            2
+        )
+        .is_err()
+    );
+    assert!(
+        checked_stream_slice(
+            &bytes,
+            &inv.file_sha256,
+            &Limits::default(),
+            "/__substg1.0_0037001F",
+            0,
+            0
+        )
+        .is_ok()
+    );
+    // Unreasonably large caller limits rejected everywhere.
+    let huge = Limits {
+        max_stream_bytes: usize::MAX,
+        ..Default::default()
+    };
+    assert!(matches!(
+        inventory(&bytes, &huge),
+        Err(EvidenceError::LimitExceeded { .. })
+    ));
+    assert!(
+        checked_stream_slice(
+            &bytes,
+            &inv.file_sha256,
+            &huge,
+            "/__substg1.0_0037001F",
+            0,
+            1
+        )
+        .is_err()
+    );
+    assert!(!verify(&bytes, &inv, &huge).failures.is_empty());
+    // Wrong hash binding.
+    assert!(
+        checked_stream_slice(
+            &bytes,
+            "00",
+            &Limits::default(),
+            "/__substg1.0_0037001F",
+            0,
+            1
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn boolean_is_fixed_and_multivalued_and_unknown_rejected() {
+    // Boolean 0x0C1A/0x000B inline; multi-valued 0x101F rejected.
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    let mut props = vec![0u8; 32];
+    let mut v = [0u8; 8];
+    v[0] = 1;
+    props.extend_from_slice(&fixed_entry(0x0C1A_000B, v));
+    put(&mut comp, "/__properties_version1.0", &props);
+    let bytes = comp.into_inner().into_inner();
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    assert_eq!(inv.occurrences[0].property_type, 0x000B);
+    assert_eq!(inv.occurrences[0].fixed_raw, Some(v));
+    assert!(verify(&bytes, &inv, &Limits::default()).failures.is_empty());
+
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    let mut props = vec![0u8; 32];
+    props.extend_from_slice(&var_entry(0x1037_101F, 1));
+    put(&mut comp, "/__properties_version1.0", &props);
+    put(&mut comp, "/__substg1.0_1037101F", b"x");
+    let bytes = comp.into_inner().into_inner();
+    assert!(inventory(&bytes, &Limits::default()).is_err());
+}
+
+#[test]
+fn substring_owner_not_trusted() {
+    // A storage merely *containing* the recipient marker is not a recipient:
+    // header selection uses the immediate owner component only.
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    put(&mut comp, "/__properties_version1.0", &[0; 32]);
+    comp.create_storage("/__recip_version1.0_#00000000")
+        .unwrap();
+    comp.create_storage("/__recip_version1.0_#00000000/child")
+        .unwrap();
+    let mut props = vec![0u8; 8];
+    props.extend_from_slice(&fixed_entry(0x0065_0003, [0; 8]));
+    put(
+        &mut comp,
+        "/__recip_version1.0_#00000000/child/__properties_version1.0",
+        &props,
+    );
+    let bytes = comp.into_inner().into_inner();
+    assert!(inventory(&bytes, &Limits::default()).is_err());
+}
+
+#[test]
+fn malformed_cfb_rejected() {
+    assert!(inventory(b"\xD0\xCF\x11\xE1 truncated", &Limits::default()).is_err());
+    let empty = CompoundFile::create(Cursor::new(Vec::new()))
+        .unwrap()
+        .into_inner()
+        .into_inner();
+    assert!(inventory(&empty, &Limits::default()).is_err());
+}
+
+fn root_only(entries: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    let mut props = vec![0u8; 32];
+    for e in entries {
+        props.extend_from_slice(&e);
+    }
+    put(&mut comp, "/__properties_version1.0", &props);
+    comp.into_inner().into_inner()
+}
+#[test]
+fn unproven_fixed_types_rejected_and_0040_accepted() {
+    for t in [0x0009u16, 0x000D, 0x0010, 0x001D, 0x0000, 0x0001] {
+        let bytes = root_only(vec![fixed_entry(0x8000_0000 | t as u32, [0; 8])]);
+        assert!(inventory(&bytes, &Limits::default()).is_err(), "{t:04X}");
+    }
+    let bytes = root_only(vec![fixed_entry(0x8000_0040, [0; 8])]);
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    assert_eq!(inv.occurrences[0].property_type, 0x0040);
+}
+#[test]
+fn stream_backed_requires_exact_listed_type() {
+    for t in [0x0100u16, 0x0103, 0x101F, 0x0049] {
+        let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        let mut props = vec![0u8; 32];
+        props.extend_from_slice(&var_entry(0x8000_0000 | t as u32, 1));
+        put(&mut comp, "/__properties_version1.0", &props);
+        put(&mut comp, &format!("/__substg1.0_8000{:04X}", t), b"x");
+        assert!(
+            inventory(&comp.into_inner().into_inner(), &Limits::default()).is_err(),
+            "{t:04X}"
+        );
+    }
+    // 0048 (PtypGuid) is stream-backed per MS-OXMSG 2.1.3.
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    let mut props = vec![0u8; 32];
+    props.extend_from_slice(&var_entry(0x8000_0048, 16));
+    put(&mut comp, "/__properties_version1.0", &props);
+    put(&mut comp, "/__substg1.0_80000048", &[0; 16]);
+    let bytes = comp.into_inner().into_inner();
+    assert_eq!(
+        inventory(&bytes, &Limits::default()).unwrap().occurrences[0].stream_len,
+        Some(16)
+    );
+}
+
+#[test]
+fn value_locator_must_refer_to_a_stream() {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    let mut props = vec![0u8; 32];
+    props.extend_from_slice(&var_entry(0x0037_001F, 2));
+    put(&mut comp, "/__properties_version1.0", &props);
+    comp.create_storage("/__substg1.0_0037001F").unwrap();
+    assert!(inventory(&comp.into_inner().into_inner(), &Limits::default()).is_err());
+}
+#[test]
+fn declared_and_stream_sizes_exposed_without_assertion() {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    let mut props = vec![0u8; 32];
+    props.extend_from_slice(&var_entry(0x0037_001F, 999)); // deliberately mismatched raw declared size
+    put(&mut comp, "/__properties_version1.0", &props);
+    put(&mut comp, "/__substg1.0_0037001F", b"ab");
+    let bytes = comp.into_inner().into_inner();
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    assert_eq!(inv.occurrences[0].declared_size, Some(999));
+    assert_eq!(inv.occurrences[0].stream_len, Some(2));
+}
+#[test]
+fn malformed_recip_suffix_rejected() {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    put(&mut comp, "/__properties_version1.0", &[0; 32]);
+    comp.create_storage("/__recip_version1.0_#ZZZZZZZZ")
+        .unwrap();
+    let mut props = vec![0u8; 8];
+    props.extend_from_slice(&fixed_entry(0x0065_0003, [0; 8]));
+    put(
+        &mut comp,
+        "/__recip_version1.0_#ZZZZZZZZ/__properties_version1.0",
+        &props,
+    );
+    assert!(inventory(&comp.into_inner().into_inner(), &Limits::default()).is_err());
+}
+
+#[test]
+fn duplicate_property_tag_per_owner_rejected() {
+    let bytes = root_only(vec![
+        fixed_entry(0x0039_0003, [0; 8]),
+        fixed_entry(0x0039_0003, [1; 8]),
+    ]);
+    assert!(inventory(&bytes, &Limits::default()).is_err());
+    let different_types = root_only(vec![
+        fixed_entry(0x0039_0003, [0; 8]),
+        fixed_entry(0x0039_0004, [1; 8]),
+    ]);
+    assert!(inventory(&different_types, &Limits::default()).is_err());
+}
+#[test]
+fn referenced_streams_cumulative_and_per_stream_limits() {
+    let bytes = fixture();
+    assert!(
+        inventory(
+            &bytes,
+            &Limits {
+                max_referenced_bytes: 1,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        inventory(
+            &bytes,
+            &Limits {
+                max_stream_bytes: 2,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+}
+#[test]
+fn resolve_occurrence_refuses_forged_inventory() {
+    let bytes = fixture();
+    let mut inv = inventory(&bytes, &Limits::default()).unwrap();
+    assert_eq!(
+        resolve_occurrence(&bytes, &inv, 0, &Limits::default())
+            .unwrap()
+            .len(),
+        6
+    );
+    inv.occurrences[0].locator.len = 999;
+    assert!(resolve_occurrence(&bytes, &inv, 0, &Limits::default()).is_err());
+    assert!(resolve_occurrence(&bytes, &inv, 99, &Limits::default()).is_err());
+}
+#[test]
+fn verify_size_checked_before_hashing() {
+    let bytes = fixture();
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let r = verify(
+        &bytes,
+        &inv,
+        &Limits {
+            max_input_bytes: 10,
+            ..Default::default()
+        },
+    );
+    assert!(!r.hash_matches && r.occurrences_checked == 0 && !r.failures.is_empty());
+}
