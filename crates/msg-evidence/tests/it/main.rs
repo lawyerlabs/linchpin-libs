@@ -1,6 +1,7 @@
 use cfb::CompoundFile;
 use msg_evidence::{
-    EntryKind, EvidenceError, Limits, checked_stream_slice, inventory, resolve_occurrence, verify,
+    EntryKind, EvidenceError, Limits, checked_stream_slice, decode_ptyp_string, inventory,
+    resolve_occurrence, verify,
 };
 use std::io::{Cursor, Write};
 
@@ -458,6 +459,77 @@ fn resolve_occurrence_refuses_forged_inventory() {
     inv.occurrences[0].locator.len = 999;
     assert!(resolve_occurrence(&bytes, &inv, 0, &Limits::default()).is_err());
     assert!(resolve_occurrence(&bytes, &inv, 99, &Limits::default()).is_err());
+}
+/// One root property stream with a single stream-backed occurrence.
+fn string_fixture(stream: &[u8], declared: u32, typ: u16) -> Vec<u8> {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    let mut props = vec![0u8; 32];
+    let tag = 0x0037_0000 | typ as u32;
+    props.extend_from_slice(&var_entry(tag, declared));
+    put(&mut comp, "/__properties_version1.0", &props);
+    put(&mut comp, &format!("/__substg1.0_{tag:08X}"), stream);
+    comp.into_inner().into_inner()
+}
+fn utf16le(units: &[u16]) -> Vec<u8> {
+    units.iter().flat_map(|u| u.to_le_bytes()).collect()
+}
+fn decode(bytes: &[u8]) -> Result<String, EvidenceError> {
+    let inv = inventory(bytes, &Limits::default()).expect("synthetic fixture should inventory");
+    decode_ptyp_string(bytes, &inv, 0, &Limits::default())
+}
+#[test]
+fn decode_ptyp_string_valid_non_ascii() {
+    let text = "Héllo — \u{1F600} \u{4E2D}\u{6587}";
+    let stream: Vec<u8> = text
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let bytes = string_fixture(&stream, stream.len() as u32 + 2, 0x001F);
+    assert_eq!(decode(&bytes).unwrap(), text);
+}
+#[test]
+fn decode_ptyp_string_rejects_malformed() {
+    let good = utf16le(&['A' as u16, 0]);
+    let cases: Vec<Vec<u8>> = vec![
+        vec![],                                   // empty (declared = len+2)
+        utf16le(&['A' as u16]),                   // missing final NUL
+        utf16le(&['A' as u16, 0, 'B' as u16, 0]), // interior NUL
+        utf16le(&[0]),                            // NUL-only
+        vec![0x41, 0x00, 0x42],                   // odd length
+        utf16le(&[0xD800, 0]),                    // lone high surrogate
+        utf16le(&[0xDC00, 0]),                    // lone low surrogate
+        good.clone(),
+        good.clone(),
+    ];
+    for (i, stream) in cases.iter().enumerate() {
+        let declared = stream.len() as u32 + 2;
+        // The final two cases declare sizes above and below the required size.
+        let declared = if i == 7 {
+            declared + 2
+        } else if i == 8 {
+            declared - 2
+        } else {
+            declared
+        };
+        let bytes = string_fixture(stream, declared, 0x001F);
+        assert!(decode(&bytes).is_err(), "malformed case {i} accepted");
+    }
+}
+#[test]
+fn decode_ptyp_string_rejects_wrong_type_and_forged_inventory() {
+    let stream = utf16le(&['A' as u16, 0]);
+    // PtypString8 (001E) with identical bytes is not PtypString.
+    let bytes = string_fixture(&stream, stream.len() as u32 + 2, 0x001E);
+    assert!(decode(&bytes).is_err());
+    // Forged declared_size: resolve_occurrence refuses before decoding.
+    let bytes = string_fixture(&stream, stream.len() as u32 + 2, 0x001F);
+    let mut inv = inventory(&bytes, &Limits::default()).unwrap();
+    assert!(decode_ptyp_string(&bytes, &inv, 99, &Limits::default()).is_err());
+    let other = string_fixture(&utf16le(&['B' as u16, 0]), 6, 0x001F);
+    assert!(decode_ptyp_string(&other, &inv, 0, &Limits::default()).is_err());
+    inv.occurrences[0].declared_size = Some(9999);
+    assert!(decode_ptyp_string(&bytes, &inv, 0, &Limits::default()).is_err());
 }
 #[test]
 fn verify_size_checked_before_hashing() {

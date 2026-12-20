@@ -5,15 +5,16 @@
 //! complete original bytes. Physical sector offsets are not used. `verify`
 //! regenerates and compares the inventory, including its readability probes.
 //! `checked_stream_slice` separately reads a hash-bound stream slice. The crate
-//! reports raw facts only (paths, offsets, bytes, counts). It decodes no values, no
-//! dates, no timezones, and makes no `.eml` parity claim.
+//! reports raw facts only (paths, offsets, bytes, counts), except for the
+//! single strict `decode_ptyp_string` subset below. It decodes no dates, no
+//! timezones, infers no message field semantics, and makes no `.eml` parity claim.
 //!
 //! Scope: property streams (`__properties_version1.0`) of the top-level
 //! message, recipient and attachment storages, plus a raw entry inventory.
 //! Embedded messages, multi-valued properties and unproven property types
 //! are rejected, not inferred. Named-property mapping (`__nameid_version1.0`)
 //! contents, multi-valued element splitting, attachment method semantics
-//! and all value decoding are out of scope and are not inferred.
+//! and decoding other than strict PtypString are out of scope.
 //!
 //! Hostile input: input size, entry count, property-stream count and
 //! per-stream read size are checked before / during parsing and returned
@@ -141,8 +142,8 @@ pub struct Occurrence {
     /// Raw 8-byte inline value (fixed-length only); never decoded.
     pub fixed_raw: Option<[u8; 8]>,
     /// Stream length from the CFB entry, raw (stream-backed only).
-    /// No correctness assertion is made relating `declared_size` and
-    /// `stream_len`; interpreting their relationship is out of scope.
+    /// The inventory does not compare this to `declared_size`; the strict
+    /// PtypString decoder checks their relationship before decoding.
     pub stream_len: Option<u64>,
 }
 
@@ -553,6 +554,74 @@ pub fn checked_stream_slice(
     let mut buf = vec![0u8; len as usize];
     stream.read_exact(&mut buf).map_err(io_err)?;
     Ok(buf)
+}
+
+/// Decode one verified `PtypString` (`0x001F`) occurrence to a `String`.
+///
+/// Strict subset only (MS-OXCDATA 2.11.1: UTF-16LE with terminating null;
+/// MS-OXMSG 2.4.2.2: `Size` is stream bytes + 2 and at least one character):
+/// resolves via [`resolve_occurrence`] first, so forged/stale inventories
+/// are refused before any bytes are decoded. Rejects wrong types, missing
+/// or mismatched `declared_size`/`stream_len`, empty or odd-length streams,
+/// invalid UTF-16LE (no lossy replacement), a missing final NUL, interior
+/// NULs, and NUL-only text. Returns the text without the final NUL. No
+/// message field semantics are inferred and no `.eml` parity is claimed.
+pub fn decode_ptyp_string(
+    input: &[u8],
+    inv: &Inventory,
+    occurrence_index: usize,
+    limits: &Limits,
+) -> Result<String, EvidenceError> {
+    let bytes = resolve_occurrence(input, inv, occurrence_index, limits)?;
+    // `resolve_occurrence` regenerated and compared the inventory, so this
+    // occurrence is exactly the verified one.
+    let occ = inv.occurrences.get(occurrence_index).ok_or_else(|| {
+        EvidenceError::Malformed(format!("occurrence index {occurrence_index} out of range"))
+    })?;
+    let bad = |m: &str| EvidenceError::Malformed(format!("PtypString occurrence: {m}"));
+    if occ.property_type != 0x001F {
+        return Err(bad(&format!(
+            "property type {:04X} is not PtypString (001F)",
+            occ.property_type
+        )));
+    }
+    let (Some(declared_size), Some(stream_len)) = (occ.declared_size, occ.stream_len) else {
+        return Err(bad("missing declared_size or stream_len"));
+    };
+    if bytes.len() as u64 != stream_len {
+        return Err(bad(
+            "resolved stream length differs from inventory stream_len",
+        ));
+    }
+    if declared_size as u64 != bytes.len() as u64 + 2 {
+        return Err(bad("declared_size is not stream length + 2"));
+    }
+    if bytes.is_empty() {
+        return Err(bad("empty stream"));
+    }
+    if !bytes.len().is_multiple_of(2) {
+        return Err(bad("odd-length stream: not UTF-16LE units"));
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    if units.last() != Some(&0) {
+        return Err(bad("missing final UTF-16 NUL terminator"));
+    }
+    let text_units = &units[..units.len() - 1];
+    if text_units.is_empty() {
+        return Err(bad("NUL-only text: at least one character required"));
+    }
+    if text_units.contains(&0) {
+        return Err(bad("interior NUL in text"));
+    }
+    // Strict decode: unpaired surrogates are errors, never lossy-replaced.
+    char::decode_utf16(text_units.iter().copied())
+        .collect::<Result<String, _>>()
+        .map_err(|_| bad("invalid UTF-16LE (unpaired surrogate)"))
 }
 
 /// Regeneration check (not independent source-span verification): regenerate
