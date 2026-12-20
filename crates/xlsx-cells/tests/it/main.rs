@@ -79,7 +79,7 @@ fn sparse_cell_keeps_its_absolute_coordinate() {
 }
 
 #[test]
-fn date_cells_are_not_silently_stripped_of_time_zone_information() {
+fn date_styled_number_preserves_original_serial() {
     let mut writer = XlsxWriter::new();
     writer.add_sheet("Data").set_cell_styled(
         0,
@@ -87,29 +87,87 @@ fn date_cells_are_not_silently_stripped_of_time_zone_information() {
         CellData::Number(45_000.0),
         CellStyle::new().number_format(NumberFormat::Date),
     );
+    writer.add_sheet("Ambiguous").set_cell_styled(
+        0,
+        0,
+        CellData::Number(60.0),
+        CellStyle::new().number_format(NumberFormat::Date),
+    );
     let mut out = Cursor::new(Vec::new());
     writer.write_to(&mut out).unwrap();
-    assert!(matches!(
-        read_cells(&out.into_inner()),
-        Err(ReadError::Unsupported { .. })
-    ));
+    let wb = read_cells(&out.into_inner()).expect("date-styled serial");
+    assert!(!wb.date1904);
+    assert_eq!(
+        wb.sheets[0].cells[0].value,
+        TypedValue::DateStyledSerial(45_000.0)
+    );
+    assert_eq!(
+        wb.sheets[1].cells[0].value,
+        TypedValue::DateStyledSerial(60.0)
+    );
 }
 
 #[test]
-fn custom_date_format_is_not_silently_treated_as_a_plain_number() {
+fn custom_date_format_preserves_fractional_serial() {
     let mut writer = XlsxWriter::new();
     writer.add_sheet("Data").set_cell_styled(
         0,
         0,
-        CellData::Number(45_000.0),
+        CellData::Number(45_000.5),
         CellStyle::new().number_format_code("yyyy-mm-dd hh:mm:ss"),
+    );
+    writer.add_sheet("Time").set_cell_styled(
+        0,
+        0,
+        CellData::Number(0.5),
+        CellStyle::new().number_format_code("hh:mm:ss"),
     );
     let mut out = Cursor::new(Vec::new());
     writer.write_to(&mut out).unwrap();
-    assert!(matches!(
-        read_cells(&out.into_inner()),
-        Err(ReadError::Unsupported { .. })
-    ));
+    let wb = read_cells(&out.into_inner()).expect("fractional serial");
+    assert_eq!(
+        wb.sheets[0].cells[0].value,
+        TypedValue::DateStyledSerial(45_000.5)
+    );
+    assert_eq!(
+        wb.sheets[1].cells[0].value,
+        TypedValue::DateStyledSerial(0.5)
+    );
+}
+
+#[test]
+fn date1904_ambiguous_serial_is_returned_with_flag_not_a_date() {
+    let wb = read_cells(include_bytes!("../fixtures/date1904-serial.xlsx")).expect("1904 serial");
+    assert!(wb.date1904);
+    assert_eq!(
+        wb.sheets[0].cells[0].value,
+        TypedValue::DateStyledSerial(61.5)
+    );
+}
+
+#[test]
+fn date_styled_formula_cached_value_keeps_formula_distinction() {
+    let mut writer = XlsxWriter::new();
+    writer.add_sheet("Data").set_cell_styled(
+        0,
+        0,
+        CellData::FormulaWithValue {
+            formula: "TODAY()+0.5".into(),
+            cached: Box::new(CellData::Number(45_000.5)),
+        },
+        CellStyle::new().number_format(NumberFormat::Date),
+    );
+    let mut out = Cursor::new(Vec::new());
+    writer.write_to(&mut out).unwrap();
+    let wb = read_cells(&out.into_inner()).expect("formula cached serial");
+    assert_eq!(
+        wb.sheets[0].cells[0].formula.as_deref(),
+        Some("TODAY()+0.5")
+    );
+    assert_eq!(
+        wb.sheets[0].cells[0].value,
+        TypedValue::DateStyledSerial(45_000.5)
+    );
 }
 
 #[test]

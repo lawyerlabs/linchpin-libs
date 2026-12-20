@@ -2,8 +2,10 @@
 //! XLSX-only, bounded cell reader built on public `office_oxide` 0.1.17 rustdoc.
 //!
 //! Facts only: source sheet order/name, absolute 0-based coordinates, typed
-//! values, and formula vs. cached-value distinction. Date cells are rejected
-//! because the underlying parser can discard a source time-zone offset.
+//! values, and formula vs. cached-value distinction. Date-styled numeric
+//! cells are returned as parsed floating-point serials with the workbook
+//! `date1904` flag; no calendar date is invented. Recognized ISO date cells
+//! are rejected because the underlying parser can discard their time zone.
 //! This reader covers cells only, not a complete workbook extraction.
 
 use std::collections::HashSet;
@@ -83,6 +85,11 @@ pub enum SheetState {
 pub enum TypedValue {
     Empty,
     Number(f64),
+    /// Numeric cell whose style the underlying reader recognizes as date-like.
+    /// This is the parsed `f64`, not the source's original decimal spelling.
+    /// It may encode a date, time or duration. Date interpretation also
+    /// requires the workbook `date1904` flag and appropriate domain context.
+    DateStyledSerial(f64),
     Text(String),
     Boolean(bool),
     Error(String),
@@ -96,7 +103,7 @@ pub struct Cell {
     pub value: TypedValue,
     /// Formula text as stored, without a leading `=`, when present.
     pub formula: Option<String>,
-    /// The source style index, whose formatting this reader does not interpret.
+    /// Source style index; only date-like classification is interpreted.
     pub style_index: Option<u32>,
 }
 
@@ -117,8 +124,9 @@ pub struct Workbook {
 }
 
 /// Read all cells from caller-supplied XLSX bytes. XLSX only: any other
-/// format, macro workbook, unreadable sheet/part, or formula without a
-/// cached value is rejected rather than silently dropped.
+/// format, macro workbook, detected unreadable sheet/part, or formula without a
+/// cached value is rejected rather than silently dropped. The underlying reader
+/// cannot validate all source cell types; see the crate README.
 pub fn read_cells(input: &[u8]) -> Result<Workbook, ReadError> {
     if input.is_empty() {
         return Err(ReadError::Empty);
@@ -233,23 +241,20 @@ pub fn read_cells(input: &[u8]) -> Result<Workbook, ReadError> {
                         reason: "rich cell content is not preserved".into(),
                     });
                 }
-                if matches!(&cell.value, CellValue::Number(_))
+                let date_styled = matches!(&cell.value, CellValue::Number(_))
                     && cell
                         .style_index
-                        .is_some_and(|style| date_styles.contains(&style))
-                {
-                    return Err(ReadError::Unsupported {
-                        reason: "date-styled numbers require a qualified date representation"
-                            .into(),
-                    });
-                }
+                        .is_some_and(|style| date_styles.contains(&style));
                 if !seen.insert((cell.reference.col, cell.reference.row)) {
                     return Err(ReadError::Damaged {
                         reason: format!("sheet {:?}: duplicate cell {}", ws.name, cell.reference),
                     });
                 }
                 let formula = cell.formula().map(str::to_owned);
-                let value = typed_value(&xlsx.shared_strings, &cell.value)?;
+                let value = match typed_value(&xlsx.shared_strings, &cell.value)? {
+                    TypedValue::Number(n) if date_styled => TypedValue::DateStyledSerial(n),
+                    value => value,
+                };
                 let text_bytes = match &value {
                     TypedValue::Text(s) | TypedValue::Error(s) => s.len(),
                     _ => 0,
