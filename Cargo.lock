@@ -2421,6 +2421,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "xlsx-cells"
+version = "0.1.0"
+dependencies = [
+ "office_oxide",
+]
+
+[[package]]
 name = "zerocopy"
 version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"
