@@ -1413,7 +1413,10 @@ fn sender_forged_stale_and_locator_tampering_no_partial_success() {
 }
 
 // --- attachment_properties / resolve_by_value_attachment ---
-use msg_evidence::{AttachmentProperties, attachment_properties, resolve_by_value_attachment};
+use msg_evidence::{
+    AttachmentBatchStatus, AttachmentProperties, AttachmentResolution, attachment_properties,
+    resolve_by_value_attachment, resolve_by_value_attachments,
+};
 fn att_int(pid: u16, v: u32) -> Vec<u8> {
     let mut f = [0u8; 8];
     f[..4].copy_from_slice(&v.to_le_bytes());
@@ -1712,4 +1715,205 @@ fn attachments_forged_stale_locator_and_caps_no_partial() {
     einv.entries.clear();
     assert!(attachment_properties(&empty, &einv, &Limits::default()).is_err());
     assert_eq!(atts(&empty).unwrap(), Vec::<AttachmentProperties>::new());
+}
+
+fn batch(bytes: &[u8], limits: &Limits) -> Result<Vec<AttachmentResolution>, EvidenceError> {
+    let inv = inventory(bytes, limits).expect("inventory should succeed");
+    resolve_by_value_attachments(bytes, &inv, limits)
+}
+#[test]
+fn batch_multiple_different_identical_and_empty() {
+    let (d0, ds0) = att_bin(0x3701, b"hello", None);
+    let (d1, ds1) = att_bin(0x3701, b"hello", None);
+    let (d2, ds2) = att_bin(0x3701, b"world", None);
+    let (d3, ds3) = att_bin(0x3701, b"", None);
+    let bytes = build_attach(vec![
+        (A0, vec![att_entry(att_int(0x3705, 1)), att_stream(d0, ds0)]),
+        (A1, vec![att_entry(att_int(0x3705, 1)), att_stream(d1, ds1)]),
+        (
+            "/__attach_version1.0_#00000002",
+            vec![att_entry(att_int(0x3705, 1)), att_stream(d2, ds2)],
+        ),
+        (
+            "/__attach_version1.0_#00000003",
+            vec![att_entry(att_int(0x3705, 1)), att_stream(d3, ds3)],
+        ),
+    ]);
+    let out = batch(&bytes, &Limits::default()).unwrap();
+    assert_eq!(out.len(), 4);
+    assert_eq!(
+        out[0].status,
+        AttachmentBatchStatus::ByValue {
+            data: b"hello".to_vec()
+        }
+    );
+    assert_eq!(
+        out[1].status,
+        AttachmentBatchStatus::ByValue {
+            data: b"hello".to_vec()
+        }
+    );
+    assert_ne!(
+        out[0].properties.data_occurrence_index,
+        out[1].properties.data_occurrence_index
+    );
+    assert_eq!(
+        out[2].status,
+        AttachmentBatchStatus::ByValue {
+            data: b"world".to_vec()
+        }
+    );
+    // Valid empty bytes is ByValue, not MissingData.
+    assert_eq!(
+        out[3].status,
+        AttachmentBatchStatus::ByValue { data: Vec::new() }
+    );
+    // Matches single resolver for valid values.
+    for (r, path) in out.iter().zip([
+        A0,
+        A1,
+        "/__attach_version1.0_#00000002",
+        "/__attach_version1.0_#00000003",
+    ]) {
+        if let AttachmentBatchStatus::ByValue { data } = &r.status {
+            assert_eq!(&resolve(&bytes, path).unwrap(), data);
+        }
+    }
+}
+#[test]
+fn batch_statuses_preserve_order_and_no_partial_on_error() {
+    // Mixed: method1 data, missing method, unsupported 0/2/4/5/6/7/99, method1 missing data, zero-occ storage.
+    let mut children: Vec<(&str, AttachProps)> = Vec::new();
+    let (d, ds) = att_bin(0x3701, b"x", None);
+    children.push((A0, vec![att_entry(att_int(0x3705, 1)), att_stream(d, ds)]));
+    let (d, ds) = att_bin(0x3701, b"y", None);
+    children.push((A1, vec![att_stream(d, ds)])); // missing method, data present
+    let paths = [
+        "/__attach_version1.0_#00000002",
+        "/__attach_version1.0_#00000003",
+        "/__attach_version1.0_#00000004",
+        "/__attach_version1.0_#00000005",
+        "/__attach_version1.0_#00000006",
+        "/__attach_version1.0_#00000007",
+        "/__attach_version1.0_#00000008",
+    ];
+    for (p, m) in paths.into_iter().zip([0u32, 2, 4, 5, 6, 7, 99]) {
+        let (d, ds) = att_bin(0x3701, b"z", None);
+        children.push((p, vec![att_entry(att_int(0x3705, m)), att_stream(d, ds)]));
+    }
+    children.push((
+        "/__attach_version1.0_#00000009",
+        vec![att_entry(att_int(0x3705, 1))],
+    )); // missing data
+    children.push(("/__attach_version1.0_#0000000A", vec![])); // missing method, no data
+    let bytes = build_attach(children);
+    let out = batch(&bytes, &Limits::default()).unwrap();
+    assert_eq!(out.len(), 11);
+    assert_eq!(
+        out[0].status,
+        AttachmentBatchStatus::ByValue {
+            data: b"x".to_vec()
+        }
+    );
+    assert_eq!(out[1].status, AttachmentBatchStatus::MissingMethod);
+    for (i, m) in [0u32, 2, 4, 5, 6, 7, 99].into_iter().enumerate() {
+        assert_eq!(
+            out[2 + i].status,
+            AttachmentBatchStatus::UnsupportedMethod { method: m }
+        );
+    }
+    assert_eq!(out[9].status, AttachmentBatchStatus::MissingData);
+    assert_eq!(out[10].status, AttachmentBatchStatus::MissingMethod);
+    assert_eq!(out[0].properties.storage_path, A0);
+    assert_eq!(out[1].properties.storage_path, A1);
+    for result in &out[1..] {
+        assert!(resolve(&bytes, &result.properties.storage_path).is_err());
+    }
+    // No partial: bad size in second attachment makes whole batch error.
+    let (good, gb) = att_bin(0x3701, b"good", None);
+    let (bad, bb) = att_bin(0x3701, b"bad", Some(2));
+    let mixed = build_attach(vec![
+        (
+            A0,
+            vec![att_entry(att_int(0x3705, 1)), att_stream(good, gb)],
+        ),
+        (A1, vec![att_stream(bad, bb)]),
+    ]);
+    assert!(batch(&mixed, &Limits::default()).is_err());
+    let (invalid, data) = att_bin(0x3701, b"bad", Some(2));
+    let unsupported_with_invalid_data = build_attach(vec![(
+        A0,
+        vec![att_entry(att_int(0x3705, 2)), att_stream(invalid, data)],
+    )]);
+    assert!(inventory(&unsupported_with_invalid_data, &Limits::default()).is_ok());
+    assert!(batch(&unsupported_with_invalid_data, &Limits::default()).is_err());
+    // Empty inventory -> empty batch, but tampered inv errors.
+    let empty = build_attach(vec![]);
+    assert_eq!(
+        batch(&empty, &Limits::default()).unwrap(),
+        Vec::<AttachmentResolution>::new()
+    );
+    let einv = inventory(&empty, &Limits::default()).unwrap();
+    let mut forged = einv.clone();
+    forged.entries.clear();
+    assert!(resolve_by_value_attachments(&empty, &forged, &Limits::default()).is_err());
+}
+#[test]
+fn batch_forged_tampered_limits_and_cumulative() {
+    let (d, ds) = att_bin(0x3701, b"abc", None);
+    let bytes = build_attach(vec![(
+        A0,
+        vec![att_entry(att_int(0x3705, 1)), att_stream(d, ds)],
+    )]);
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let mut forged = inv.clone();
+    let di = forged
+        .occurrences
+        .iter()
+        .position(|o| o.property_id == 0x3701)
+        .unwrap();
+    forged.occurrences[di].locator.len += 1;
+    assert!(resolve_by_value_attachments(&bytes, &forged, &Limits::default()).is_err());
+    let other = build_attach(vec![(A0, vec![att_entry(att_int(0x3705, 2))])]);
+    assert!(resolve_by_value_attachments(&other, &inv, &Limits::default()).is_err());
+    // Per-stream limit: stream of 3 bytes with max_stream_bytes=2.
+    let limits = Limits {
+        max_stream_bytes: 2,
+        ..Default::default()
+    };
+    assert!(matches!(
+        resolve_by_value_attachments(&bytes, &inv, &limits),
+        Err(EvidenceError::LimitExceeded { .. })
+    ));
+    // Invalid limits (zero).
+    let limits = Limits {
+        max_input_bytes: 0,
+        ..Default::default()
+    };
+    assert!(resolve_by_value_attachments(&bytes, &inv, &limits).is_err());
+    // Cumulative: two 3-byte attachments, max_referenced_bytes=4 (inventory itself probes? inventory uses max_referenced_bytes too, so use 5: each ok, cumulative 6 > 5)
+    let (d0, ds0) = att_bin(0x3701, b"abc", None);
+    let (d1, ds1) = att_bin(0x3701, b"def", None);
+    let two = build_attach(vec![
+        (A0, vec![att_entry(att_int(0x3705, 1)), att_stream(d0, ds0)]),
+        (A1, vec![att_entry(att_int(0x3705, 1)), att_stream(d1, ds1)]),
+    ]);
+    let limits = Limits {
+        max_referenced_bytes: 5,
+        ..Default::default()
+    };
+    // inventory() itself enforces cumulative referenced bytes, so batch
+    // errors before returning anything (no partial success).
+    let tinv = inventory(&two, &Limits::default()).unwrap();
+    assert!(matches!(
+        resolve_by_value_attachments(&two, &tinv, &limits),
+        Err(EvidenceError::LimitExceeded { .. })
+    ));
+    // Wrong type / size already covered via attachment_properties reuse; assert batch errors.
+    let (bad, bb) = att_bin(0x3701, b"bad", Some(2));
+    let bad_bytes = build_attach(vec![(
+        A0,
+        vec![att_entry(att_int(0x3705, 1)), att_stream(bad, bb)],
+    )]);
+    assert!(batch(&bad_bytes, &Limits::default()).is_err());
 }
