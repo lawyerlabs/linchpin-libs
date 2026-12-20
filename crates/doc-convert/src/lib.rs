@@ -45,6 +45,10 @@ pub enum Provenance {
 }
 
 /// A rectangular region of a page, in page points (PDF) or pixels (images).
+///
+/// PDF boxes use user space: origin bottom-left, `y` at the box's bottom
+/// edge. Image (PNG/JPEG) boxes use pixels: origin top-left, `y` at the
+/// top edge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bbox {
     pub x: f32,
