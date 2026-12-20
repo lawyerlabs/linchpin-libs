@@ -570,7 +570,8 @@ fn build_text_fixture(root: Vec<Prop>, children: Vec<(&str, Vec<Prop>)>) -> Vec<
     let mut props = vec![0u8; 32];
     for p in &root {
         let tag = (p.pid as u32) << 16 | p.typ as u32;
-        props.extend_from_slice(&var_entry(tag, p.stream.len() as u32 + 2));
+        let extra = if p.typ == 0x001E { 1 } else { 2 };
+        props.extend_from_slice(&var_entry(tag, p.stream.len() as u32 + extra));
     }
     put(&mut comp, "/__properties_version1.0", &props);
     for p in &root {
@@ -582,7 +583,8 @@ fn build_text_fixture(root: Vec<Prop>, children: Vec<(&str, Vec<Prop>)>) -> Vec<
         let mut cp = vec![0u8; 8];
         for p in child_props {
             let tag = (p.pid as u32) << 16 | p.typ as u32;
-            cp.extend_from_slice(&var_entry(tag, p.stream.len() as u32 + 2));
+            let extra = if p.typ == 0x001E { 1 } else { 2 };
+            cp.extend_from_slice(&var_entry(tag, p.stream.len() as u32 + extra));
         }
         put(
             &mut comp,
