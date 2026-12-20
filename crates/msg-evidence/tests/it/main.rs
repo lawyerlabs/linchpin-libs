@@ -1027,6 +1027,179 @@ fn recipients_forged_inventory_errors() {
     }
 }
 
+// --- message_times ---
+use msg_evidence::{MessageTimes, message_times};
+fn time_entry(pid: u16, ticks: u64) -> Vec<u8> {
+    fixed_entry((pid as u32) << 16 | 0x0040, ticks.to_le_bytes())
+}
+fn times_of(bytes: &[u8]) -> Result<MessageTimes, EvidenceError> {
+    let inv = inventory(bytes, &Limits::default()).expect("inventory should succeed");
+    message_times(bytes, &inv, &Limits::default())
+}
+fn build_time_fixture(root: Vec<Vec<u8>>, child: Option<Vec<Vec<u8>>>) -> Vec<u8> {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    let mut props = vec![0u8; 32];
+    for e in &root {
+        props.extend_from_slice(e);
+    }
+    put(&mut comp, "/__properties_version1.0", &props);
+    if let Some(child) = child {
+        comp.create_storage("/__recip_version1.0_#00000000")
+            .unwrap();
+        let mut cp = vec![0u8; 8];
+        for e in &child {
+            cp.extend_from_slice(e);
+        }
+        put(
+            &mut comp,
+            "/__recip_version1.0_#00000000/__properties_version1.0",
+            &cp,
+        );
+    }
+    comp.into_inner().into_inner()
+}
+#[test]
+fn message_times_distinct_equal_and_extremes_raw() {
+    let bytes = build_time_fixture(
+        vec![
+            time_entry(0x0039, 1_234_567_890),
+            time_entry(0x0E06, 9_876_543_210),
+        ],
+        None,
+    );
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let out = message_times(&bytes, &inv, &Limits::default()).unwrap();
+    assert_eq!(out.submission.as_ref().unwrap().ticks, 1_234_567_890);
+    assert_eq!(out.delivery.as_ref().unwrap().ticks, 9_876_543_210);
+    assert_ne!(
+        out.submission.as_ref().unwrap().occurrence_index,
+        out.delivery.as_ref().unwrap().occurrence_index
+    );
+    for (id, field) in [(0x0039, &out.submission), (0x0E06, &out.delivery)] {
+        let field = field.as_ref().unwrap();
+        let o = &inv.occurrences[field.occurrence_index];
+        assert_eq!(
+            (o.owner.as_str(), o.property_id, o.property_type),
+            ("/", id, 0x0040)
+        );
+        let bytes =
+            resolve_occurrence(&bytes, &inv, field.occurrence_index, &Limits::default()).unwrap();
+        assert_eq!(u64::from_le_bytes(bytes.try_into().unwrap()), field.ticks);
+    }
+    // Equal values remain distinct occurrences.
+    let out = times_of(&build_time_fixture(
+        vec![time_entry(0x0039, 42), time_entry(0x0E06, 42)],
+        None,
+    ))
+    .unwrap();
+    assert_eq!(out.submission.as_ref().unwrap().ticks, 42);
+    assert_eq!(out.delivery.as_ref().unwrap().ticks, 42);
+    assert_ne!(
+        out.submission.as_ref().unwrap().occurrence_index,
+        out.delivery.as_ref().unwrap().occurrence_index
+    );
+    // 0 and u64::MAX preserved raw, no sentinel interpretation.
+    let out = times_of(&build_time_fixture(
+        vec![time_entry(0x0039, 0), time_entry(0x0E06, u64::MAX)],
+        None,
+    ))
+    .unwrap();
+    assert_eq!(out.submission.as_ref().unwrap().ticks, 0);
+    assert_eq!(out.delivery.as_ref().unwrap().ticks, u64::MAX);
+    // Independently absent.
+    let out = times_of(&build_time_fixture(vec![time_entry(0x0E06, 7)], None)).unwrap();
+    assert!(out.submission.is_none() && out.delivery.as_ref().unwrap().ticks == 7);
+}
+#[test]
+fn message_times_missing_and_child_only_ignored() {
+    assert_eq!(
+        times_of(&build_time_fixture(vec![], None)).unwrap(),
+        MessageTimes::default()
+    );
+    // Child occurrences (even wrong-type) ignored; root-only result.
+    let out = times_of(&build_time_fixture(
+        vec![time_entry(0x0039, 5)],
+        Some(vec![
+            fixed_entry(0x0039_0003, [0; 8]),
+            time_entry(0x0E06, 999),
+        ]),
+    ))
+    .unwrap();
+    assert_eq!(out.submission.as_ref().unwrap().ticks, 5);
+    assert!(out.delivery.is_none());
+    assert_eq!(
+        times_of(&build_time_fixture(
+            vec![],
+            Some(vec![time_entry(0x0039, 1), time_entry(0x0E06, 2)])
+        ))
+        .unwrap(),
+        MessageTimes::default()
+    );
+    let attachment = build_storages(vec![(
+        "/__attach_version1.0_#00000000",
+        vec![RE {
+            pid: 0x0039,
+            typ: 0x0040,
+            fixed: Some(3u64.to_le_bytes()),
+            stream: None,
+        }],
+    )]);
+    assert_eq!(times_of(&attachment).unwrap(), MessageTimes::default());
+}
+#[test]
+fn message_times_wrong_type_error_but_inventory_ok() {
+    for bad in [
+        fixed_entry(0x0039_0003, [0; 8]),
+        fixed_entry(0x0039_0005, [0; 8]),
+        fixed_entry(0x0E06_0006, [0; 8]),
+        fixed_entry(0x0E06_000B, [0; 8]),
+    ] {
+        let bytes = build_time_fixture(vec![bad], None);
+        assert!(inventory(&bytes, &Limits::default()).is_ok());
+        assert!(times_of(&bytes).is_err());
+    }
+    let stream_backed = build_text_fixture(vec![prop(0x0039, "not a time")], vec![]);
+    assert!(inventory(&stream_backed, &Limits::default()).is_ok());
+    assert!(times_of(&stream_backed).is_err());
+    // One good + one wrong type: error, no partial success.
+    let bytes = build_time_fixture(
+        vec![time_entry(0x0039, 1), fixed_entry(0x0E06_0003, [0; 8])],
+        None,
+    );
+    assert!(times_of(&bytes).is_err());
+}
+#[test]
+fn message_times_forged_stale_locator_and_limits() {
+    let bytes = build_time_fixture(vec![time_entry(0x0039, 11), time_entry(0x0E06, 22)], None);
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    for change in 0..4 {
+        let mut forged = inv.clone();
+        match change {
+            0 => forged.occurrences[0].flags = 0xDEAD_BEEF,
+            1 => forged.occurrences[0].locator.offset += 1,
+            2 => forged.occurrences[0].locator.len += 1,
+            _ => forged.occurrences[0].locator.stream_path.push_str("_x"),
+        }
+        assert!(message_times(&bytes, &forged, &Limits::default()).is_err());
+    }
+    let other = build_time_fixture(vec![time_entry(0x0039, 99)], None);
+    assert!(message_times(&other, &inv, &Limits::default()).is_err());
+    let limits = Limits {
+        max_input_bytes: 1,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        message_times(&bytes, &inv, &limits),
+        Err(EvidenceError::LimitExceeded { .. })
+    ));
+    // Empty result still verifies whole inventory.
+    let bytes = build_time_fixture(vec![], None);
+    let mut inv = inventory(&bytes, &Limits::default()).unwrap();
+    inv.entries.clear();
+    assert!(message_times(&bytes, &inv, &Limits::default()).is_err());
+    assert_eq!(times_of(&bytes).unwrap(), MessageTimes::default());
+}
+
 // --- sender_properties ---
 use msg_evidence::{SenderProperties, sender_properties};
 fn senders(bytes: &[u8]) -> Result<SenderProperties, EvidenceError> {

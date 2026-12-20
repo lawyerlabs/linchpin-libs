@@ -69,6 +69,11 @@ claim beyond what the checks below actually do.
   properties. It does not equate these groups or decide which maps to an
   email header. Present unsupported or malformed text is an error; absent
   properties remain absent. It verifies the inventory before reading fields.
+- `message_times` returns the raw FILETIME tick counts and source occurrence
+  indices for root message submission and delivery separately, after inventory
+  verification. Child properties are ignored; present fields with the wrong
+  type return an error. It does not interpret property flags or sentinel values,
+  convert to a calendar date, or choose a timeline event.
 - `message_text` is the root-owner text adapter:
   PidTagSubject `0x0037` and PidTagBody `0x1000` only, each strictly
   decoded via `decode_ptyp_string` and returned with its exact
@@ -96,6 +101,9 @@ claim beyond what the checks below actually do.
 
 ## Sources verified 2026-12-20 (public Microsoft specs)
 
+- [Client submission time](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/ca98145f-7f87-42b4-b0ef-124c6c6f8d83)
+  `0x0039` and [message delivery time](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/76c027d8-c871-4e40-9a14-28f6596a7732)
+  `0x0E06` are `PtypTime` (`0x0040`).
 - Sender [name](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/a3fa83f4-4e38-4aa9-ab65-17fd14daae1a) `0x0C1A`, [address type](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/9d7e2170-a38a-41d7-8a61-cc9e1dfde98c) `0x0C1E`, [email address](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/5d295c42-6a1d-4842-831e-08bd9e16613b) `0x0C1F`, and [SMTP address](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/b970e688-7602-46ad-a7be-7df7bd09f7a6) `0x5D01`.
 - Sent-representing [name](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/34c5170c-5c81-4a85-8cc8-31ae98d7f58c) `0x0042`, [address type](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/759bcd52-7ab4-4344-9c69-c84864d34d26) `0x0064`, [email address](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/f3c1c713-509b-4c93-9531-346d8621b36e) `0x0065`, and [SMTP address](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/03690c3c-cdf9-48b8-ad2e-f4b681bbeb1b) `0x5D02`.
 - [Recipient type](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/b716fab4-1bb3-4a31-8e04-689f8239981e),

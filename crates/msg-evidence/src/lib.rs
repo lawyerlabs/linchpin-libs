@@ -9,10 +9,11 @@
 //! single strict `decode_ptyp_string` subset below. It decodes no dates, no
 //! timezones and makes no `.eml` parity claim.
 //!
-//! `message_text`, `recipient_properties` and `sender_properties` are the
-//! only field-semantic adapters: they map a fixed set of MS-OXPROPS property
-//! IDs to strict values, retaining each occurrence index for citation via the
-//! verified inventory. See their docs for scope and strict limitations.
+//! `message_text`, `recipient_properties`, `sender_properties` and
+//! `message_times` are the only field-semantic adapters: they map a fixed set
+//! of MS-OXPROPS property IDs to strict values, retaining each occurrence
+//! index for citation via the verified inventory. See their docs for scope
+//! and strict limitations.
 //!
 //! Scope: property streams (`__properties_version1.0`) of the top-level
 //! message, recipient and attachment storages, plus a raw entry inventory.
@@ -1012,6 +1013,82 @@ pub fn sender_properties(
         };
         *slot = Some(TextField {
             value: read_ptyp_string_stream(&mut comp, occ, limits)?,
+            occurrence_index: idx,
+        });
+    }
+    Ok(out)
+}
+
+/// PidTagClientSubmitTime (MS-OXPROPS): client submission time, type PtypTime.
+pub const PID_TAG_CLIENT_SUBMIT_TIME: u16 = 0x0039;
+/// PidTagMessageDeliveryTime (MS-OXPROPS): message delivery time, type PtypTime.
+pub const PID_TAG_MESSAGE_DELIVERY_TIME: u16 = 0x0E06;
+
+/// Raw PtypTime FILETIME count of 100-nanosecond intervals since 1601-01-01,
+/// plus its exact `Inventory::occurrences` index. No calendar conversion, sentinel
+/// interpretation or authenticity claim is made; `0` and `u64::MAX` are
+/// preserved as raw counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawFileTime {
+    pub ticks: u64,
+    pub occurrence_index: usize,
+}
+
+/// Root-owner submission and delivery raw FILETIME tick counts, kept
+/// distinct. Each is `None` iff no root-owner occurrence with that ID exists
+/// in the verified inventory.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MessageTimes {
+    pub submission: Option<RawFileTime>,
+    pub delivery: Option<RawFileTime>,
+}
+
+/// Extract root-owner PidTagClientSubmitTime (`0x0039`) and
+/// PidTagMessageDeliveryTime (`0x0E06`) as raw little-endian `u64` FILETIME
+/// tick counts from their 8-byte `fixed_raw` values.
+///
+/// Strict scope: the entire inventory is verified against `input` under
+/// `limits` before anything is returned, including when neither field
+/// exists. Only occurrences with owner `"/"` count; child occurrences with
+/// the same IDs are ignored. A present root occurrence must be `PtypTime`
+/// (`0x0040`) with a `fixed_raw` value, otherwise it is an error, never
+/// `None`. No calendar conversion, timezone assumption, sentinel
+/// interpretation, timeline-date selection or authenticity assertion is
+/// made, and no `.eml` parity or qualification claim is made.
+pub fn message_times(
+    input: &[u8],
+    inv: &Inventory,
+    limits: &Limits,
+) -> Result<MessageTimes, EvidenceError> {
+    if inventory(input, limits)? != *inv {
+        return Err(EvidenceError::Malformed(
+            "supplied inventory does not regenerate from input".to_owned(),
+        ));
+    }
+    let mut out = MessageTimes::default();
+    for (idx, occ) in inv.occurrences.iter().enumerate() {
+        if occ.owner != "/" {
+            continue;
+        }
+        let slot = match occ.property_id {
+            PID_TAG_CLIENT_SUBMIT_TIME => &mut out.submission,
+            PID_TAG_MESSAGE_DELIVERY_TIME => &mut out.delivery,
+            _ => continue,
+        };
+        if occ.property_type != 0x0040 {
+            return Err(EvidenceError::Malformed(format!(
+                "time property {:04X}: type {:04X} is not PtypTime (0040)",
+                occ.property_id, occ.property_type
+            )));
+        }
+        let raw = occ.fixed_raw.ok_or_else(|| {
+            EvidenceError::Malformed(format!(
+                "time property {:04X}: missing fixed_raw value",
+                occ.property_id
+            ))
+        })?;
+        *slot = Some(RawFileTime {
+            ticks: u64::from_le_bytes(raw),
             occurrence_index: idx,
         });
     }
