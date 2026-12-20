@@ -29,4 +29,7 @@ chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
 # Prototype source-type validation for xlsx-cells only. Pinned; see
 # crates/xlsx-cells/ATTRIBUTION.md.
 zip = { version = "=9.10.0", default-features = false, features = ["deflate"] }
+# Loopback-only local model client; json feature for request encoding.
+ureq = { version = "3", default-features = false, features = ["json"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
 quick-xml = { version = "=0.42.0", default-features = false }
