@@ -64,7 +64,12 @@ claim beyond what the checks below actually do.
   reads each selected occurrence once from the same immutable input. The
   verified inventory's cumulative referenced-stream limit covers these
   selected streams; it does not qualify the compound-file engine itself.
-- `message_text` is the only other field-semantic adapter: root-owner
+- `sender_properties` returns the root sender and sent-representing name,
+  address type, email address and SMTP address as separate source-bound
+  properties. It does not equate these groups or decide which maps to an
+  email header. Present unsupported or malformed text is an error; absent
+  properties remain absent. It verifies the inventory before reading fields.
+- `message_text` is the root-owner text adapter:
   PidTagSubject `0x0037` and PidTagBody `0x1000` only, each strictly
   decoded via `decode_ptyp_string` and returned with its exact
   occurrence index. The entire inventory is verified first (including
@@ -91,6 +96,8 @@ claim beyond what the checks below actually do.
 
 ## Sources verified 2026-12-20 (public Microsoft specs)
 
+- Sender [name](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/a3fa83f4-4e38-4aa9-ab65-17fd14daae1a) `0x0C1A`, [address type](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/9d7e2170-a38a-41d7-8a61-cc9e1dfde98c) `0x0C1E`, [email address](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/5d295c42-6a1d-4842-831e-08bd9e16613b) `0x0C1F`, and [SMTP address](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/b970e688-7602-46ad-a7be-7df7bd09f7a6) `0x5D01`.
+- Sent-representing [name](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/34c5170c-5c81-4a85-8cc8-31ae98d7f58c) `0x0042`, [address type](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/759bcd52-7ab4-4344-9c69-c84864d34d26) `0x0064`, [email address](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/f3c1c713-509b-4c93-9531-346d8621b36e) `0x0065`, and [SMTP address](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/03690c3c-cdf9-48b8-ad2e-f4b681bbeb1b) `0x5D02`.
 - [Recipient type](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/b716fab4-1bb3-4a31-8e04-689f8239981e),
   [display name](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/38f57312-b4b1-4885-83e6-200fe0018154),
   [address type](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/13dc0b87-00df-44da-8e88-18fdb1ae2906),

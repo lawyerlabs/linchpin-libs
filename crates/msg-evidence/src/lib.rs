@@ -9,10 +9,10 @@
 //! single strict `decode_ptyp_string` subset below. It decodes no dates, no
 //! timezones and makes no `.eml` parity claim.
 //!
-//! `message_text` and `recipient_properties` are the only field-semantic
-//! adapters: they map a fixed set of MS-OXPROPS property IDs to strict
-//! values, retaining each occurrence index for citation via the verified
-//! inventory. See their docs for scope and strict limitations.
+//! `message_text`, `recipient_properties` and `sender_properties` are the
+//! only field-semantic adapters: they map a fixed set of MS-OXPROPS property
+//! IDs to strict values, retaining each occurrence index for citation via the
+//! verified inventory. See their docs for scope and strict limitations.
 //!
 //! Scope: property streams (`__properties_version1.0`) of the top-level
 //! message, recipient and attachment storages, plus a raw entry inventory.
@@ -894,16 +894,7 @@ pub fn recipient_properties(
                 | PID_TAG_ADDRESS_TYPE
                 | PID_TAG_EMAIL_ADDRESS
                 | PID_TAG_SMTP_ADDRESS => {
-                    if occ.property_type != 0x001F
-                        || occ.locator.offset != 0
-                        || Some(occ.locator.len) != occ.stream_len
-                    {
-                        return Err(EvidenceError::Malformed(
-                            "recipient text is not a complete PtypString stream".to_owned(),
-                        ));
-                    }
-                    let bytes = read_stream(&mut comp, &occ.locator.stream_path, limits)?;
-                    let value = decode_ptyp_string_bytes(occ, &bytes)?;
+                    let value = read_ptyp_string_stream(&mut comp, occ, limits)?;
                     let field = TextField {
                         value,
                         occurrence_index: idx,
@@ -919,6 +910,110 @@ pub fn recipient_properties(
             }
         }
         out.push(rec);
+    }
+    Ok(out)
+}
+
+/// Read and strictly decode one verified occurrence's complete PtypString
+/// stream, bounded by `limits`. Caller must have verified `inv` first.
+fn read_ptyp_string_stream<F: Read + Seek>(
+    comp: &mut CompoundFile<F>,
+    occ: &Occurrence,
+    limits: &Limits,
+) -> Result<String, EvidenceError> {
+    if occ.property_type != 0x001F
+        || occ.locator.offset != 0
+        || Some(occ.locator.len) != occ.stream_len
+    {
+        return Err(EvidenceError::Malformed(
+            "text occurrence is not a complete PtypString stream".to_owned(),
+        ));
+    }
+    let bytes = read_stream(comp, &occ.locator.stream_path, limits)?;
+    decode_ptyp_string_bytes(occ, &bytes)
+}
+
+/// PidTagSenderName (MS-OXPROPS): type PtypString.
+pub const PID_TAG_SENDER_NAME: u16 = 0x0C1A;
+/// PidTagSenderAddressType (MS-OXPROPS): type PtypString.
+pub const PID_TAG_SENDER_ADDRESS_TYPE: u16 = 0x0C1E;
+/// PidTagSenderEmailAddress (MS-OXPROPS): type PtypString.
+pub const PID_TAG_SENDER_EMAIL_ADDRESS: u16 = 0x0C1F;
+/// PidTagSenderSmtpAddress (MS-OXPROPS): type PtypString.
+pub const PID_TAG_SENDER_SMTP_ADDRESS: u16 = 0x5D01;
+/// PidTagSentRepresentingName (MS-OXPROPS): type PtypString.
+pub const PID_TAG_SENT_REPRESENTING_NAME: u16 = 0x0042;
+/// PidTagSentRepresentingAddressType (MS-OXPROPS): type PtypString.
+pub const PID_TAG_SENT_REPRESENTING_ADDRESS_TYPE: u16 = 0x0064;
+/// PidTagSentRepresentingEmailAddress (MS-OXPROPS): type PtypString.
+pub const PID_TAG_SENT_REPRESENTING_EMAIL_ADDRESS: u16 = 0x0065;
+/// PidTagSentRepresentingSmtpAddress (MS-OXPROPS): type PtypString.
+pub const PID_TAG_SENT_REPRESENTING_SMTP_ADDRESS: u16 = 0x5D02;
+
+/// One sender identity group: optional PtypString fields, each retaining
+/// its exact `Inventory::occurrences` index. Absence is `None`; a present
+/// non-Unicode or malformed value is an error, never `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SenderIdentityGroup {
+    pub name: Option<TextField>,
+    pub address_type: Option<TextField>,
+    pub email_address: Option<TextField>,
+    pub smtp_address: Option<TextField>,
+}
+
+/// Root-owner sender and sent-representing property groups, kept distinct.
+/// They are not asserted to be the same identity, are not assigned to any
+/// `From` or `Sender` header, and a non-SMTP address is not equated with
+/// the SMTP address.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SenderProperties {
+    pub sender: SenderIdentityGroup,
+    pub sent_representing: SenderIdentityGroup,
+}
+
+/// Extract root-owner sender (`0x0C1A`, `0x0C1E`, `0x0C1F`, `0x5D01`) and
+/// sent-representing (`0x0042`, `0x0064`, `0x0065`, `0x5D02`) properties,
+/// each strictly decoded as PtypString after one inventory verification,
+/// using the stream reader shared with [`recipient_properties`].
+///
+/// Strict limitations: the entire inventory is verified against `input`
+/// under `limits` before anything is returned, including when no fields
+/// exist. Only occurrences with owner `"/"` count; identical IDs in child
+/// storages are ignored. A present root occurrence that is not strictly
+/// decodable PtypString (including PtypString8 `0x001E` or malformed
+/// UTF-16LE) is an error, never `None`. No dates are decoded and no
+/// `.eml` parity or graph claim is made.
+pub fn sender_properties(
+    input: &[u8],
+    inv: &Inventory,
+    limits: &Limits,
+) -> Result<SenderProperties, EvidenceError> {
+    if inventory(input, limits)? != *inv {
+        return Err(EvidenceError::Malformed(
+            "supplied inventory does not regenerate from input".to_owned(),
+        ));
+    }
+    let mut comp = CompoundFile::open_strict(Cursor::new(input)).map_err(io_err)?;
+    let mut out = SenderProperties::default();
+    for (idx, occ) in inv.occurrences.iter().enumerate() {
+        if occ.owner != "/" {
+            continue;
+        }
+        let slot = match occ.property_id {
+            PID_TAG_SENDER_NAME => &mut out.sender.name,
+            PID_TAG_SENDER_ADDRESS_TYPE => &mut out.sender.address_type,
+            PID_TAG_SENDER_EMAIL_ADDRESS => &mut out.sender.email_address,
+            PID_TAG_SENDER_SMTP_ADDRESS => &mut out.sender.smtp_address,
+            PID_TAG_SENT_REPRESENTING_NAME => &mut out.sent_representing.name,
+            PID_TAG_SENT_REPRESENTING_ADDRESS_TYPE => &mut out.sent_representing.address_type,
+            PID_TAG_SENT_REPRESENTING_EMAIL_ADDRESS => &mut out.sent_representing.email_address,
+            PID_TAG_SENT_REPRESENTING_SMTP_ADDRESS => &mut out.sent_representing.smtp_address,
+            _ => continue,
+        };
+        *slot = Some(TextField {
+            value: read_ptyp_string_stream(&mut comp, occ, limits)?,
+            occurrence_index: idx,
+        });
     }
     Ok(out)
 }
