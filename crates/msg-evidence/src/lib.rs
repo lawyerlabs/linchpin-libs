@@ -7,7 +7,12 @@
 //! `checked_stream_slice` separately reads a hash-bound stream slice. The crate
 //! reports raw facts only (paths, offsets, bytes, counts), except for the
 //! single strict `decode_ptyp_string` subset below. It decodes no dates, no
-//! timezones, infers no message field semantics, and makes no `.eml` parity claim.
+//! timezones and makes no `.eml` parity claim.
+//!
+//! `message_text` is the only field-semantic adapter: it maps exactly two
+//! MS-OXPROPS property IDs at the root owner to strict `PtypString` values,
+//! retaining each occurrence index for citation via the verified inventory.
+//! See its docs for source URLs and strict limitations.
 //!
 //! Scope: property streams (`__properties_version1.0`) of the top-level
 //! message, recipient and attachment storages, plus a raw entry inventory.
@@ -670,6 +675,77 @@ pub fn verify(input: &[u8], inv: &Inventory, limits: &Limits) -> VerifyReport {
             }
         }
     }
+}
+
+/// PidTagSubject (MS-OXPROPS): subject, type PtypString.
+pub const PID_TAG_SUBJECT: u16 = 0x0037;
+/// PidTagBody (MS-OXPROPS): unformatted/plain-text body, type PtypString.
+pub const PID_TAG_BODY: u16 = 0x1000;
+
+/// A decoded root-owner property value plus its exact index in
+/// `Inventory::occurrences`, so a consumer can retain the inventory's
+/// source hash, owner, property id/type and locator for citation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextField {
+    pub value: String,
+    pub occurrence_index: usize,
+}
+
+/// Root-owner subject and plain-text body property values only. Each is
+/// `None` iff no root-owner occurrence with that property ID exists in the
+/// verified inventory. This does not assert the body is complete or
+/// definitive: other body representations (e.g. HTML) are not inspected.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MessageText {
+    pub subject: Option<TextField>,
+    pub body: Option<TextField>,
+}
+
+/// Extract root-owner PidTagSubject (`0x0037`) and PidTagBody (`0x1000`)
+/// values, each strictly decoded as PtypString via [`decode_ptyp_string`].
+///
+/// Sources (Microsoft Open Specifications, MS-OXPROPS):
+/// - [PidTagSubject](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/f60d4b96-2afa-44be-9b05-77f1f06dab0b)
+/// - [PidTagBody](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/47171b46-6ec2-4b39-94dc-58098dc71374)
+///
+/// Strict limitations: the entire inventory is verified against `input`
+/// under `limits` before anything is returned, including when neither
+/// field exists. Only occurrences with owner `"/"` count; recipient and
+/// attachment occurrences with the same property IDs are ignored. A
+/// present root occurrence that is not strictly decodable PtypString
+/// (including PtypString8 `0x001E` or malformed UTF-16LE) is an error,
+/// never `None`. No other email semantics are inferred.
+pub fn message_text(
+    input: &[u8],
+    inv: &Inventory,
+    limits: &Limits,
+) -> Result<MessageText, EvidenceError> {
+    if inventory(input, limits)? != *inv {
+        return Err(EvidenceError::Malformed(
+            "supplied inventory does not regenerate from input".to_owned(),
+        ));
+    }
+    let mut out = MessageText::default();
+    for (idx, occ) in inv.occurrences.iter().enumerate() {
+        if occ.owner != "/" {
+            continue;
+        }
+        let slot = match occ.property_id {
+            PID_TAG_SUBJECT => Some(&mut out.subject),
+            PID_TAG_BODY => Some(&mut out.body),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            // Verified above; decode_ptyp_string re-verifies and errors
+            // on any non-PtypString / malformed present value.
+            let value = decode_ptyp_string(input, inv, idx, limits)?;
+            *slot = Some(TextField {
+                value,
+                occurrence_index: idx,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Resolve one occurrence only if `inv` regenerates exactly from `input`.

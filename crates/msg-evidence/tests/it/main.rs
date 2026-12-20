@@ -1,7 +1,7 @@
 use cfb::CompoundFile;
 use msg_evidence::{
-    EntryKind, EvidenceError, Limits, checked_stream_slice, decode_ptyp_string, inventory,
-    resolve_occurrence, verify,
+    EntryKind, EvidenceError, Limits, MessageText, checked_stream_slice, decode_ptyp_string,
+    inventory, message_text, resolve_occurrence, verify,
 };
 use std::io::{Cursor, Write};
 
@@ -544,4 +544,200 @@ fn verify_size_checked_before_hashing() {
         },
     );
     assert!(!r.hash_matches && r.occurrences_checked == 0 && !r.failures.is_empty());
+}
+
+fn utf16_stream(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+struct Prop {
+    pid: u16,
+    typ: u16,
+    stream: Vec<u8>,
+}
+fn prop(pid: u16, text: &str) -> Prop {
+    Prop {
+        pid,
+        typ: 0x001F,
+        stream: utf16_stream(text),
+    }
+}
+/// Root props plus optional (storage path, props) children. Synthetic only.
+fn build_text_fixture(root: Vec<Prop>, children: Vec<(&str, Vec<Prop>)>) -> Vec<u8> {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    let mut props = vec![0u8; 32];
+    for p in &root {
+        let tag = (p.pid as u32) << 16 | p.typ as u32;
+        let extra = if p.typ == 0x001E { 1 } else { 2 };
+        props.extend_from_slice(&var_entry(tag, p.stream.len() as u32 + extra));
+    }
+    put(&mut comp, "/__properties_version1.0", &props);
+    for p in &root {
+        let tag = (p.pid as u32) << 16 | p.typ as u32;
+        put(&mut comp, &format!("/__substg1.0_{tag:08X}"), &p.stream);
+    }
+    for (storage, child_props) in &children {
+        comp.create_storage(storage).unwrap();
+        let mut cp = vec![0u8; 8];
+        for p in child_props {
+            let tag = (p.pid as u32) << 16 | p.typ as u32;
+            let extra = if p.typ == 0x001E { 1 } else { 2 };
+            cp.extend_from_slice(&var_entry(tag, p.stream.len() as u32 + extra));
+        }
+        put(
+            &mut comp,
+            &format!("{storage}/__properties_version1.0"),
+            &cp,
+        );
+        for p in child_props {
+            let tag = (p.pid as u32) << 16 | p.typ as u32;
+            put(
+                &mut comp,
+                &format!("{storage}/__substg1.0_{tag:08X}"),
+                &p.stream,
+            );
+        }
+    }
+    comp.into_inner().into_inner()
+}
+fn text_of(bytes: &[u8]) -> Result<MessageText, EvidenceError> {
+    let inv = inventory(bytes, &Limits::default()).expect("synthetic fixture should inventory");
+    message_text(bytes, &inv, &Limits::default())
+}
+#[test]
+fn message_text_subject_and_body_independent_non_ascii() {
+    let bytes = build_text_fixture(
+        vec![
+            prop(0x0037, "Sujet — héllo"),
+            prop(0x1000, "Body 中文 \u{1F600}"),
+        ],
+        vec![],
+    );
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let out = message_text(&bytes, &inv, &Limits::default()).unwrap();
+    assert_eq!(out.subject.as_ref().unwrap().value, "Sujet — héllo");
+    assert_eq!(out.body.as_ref().unwrap().value, "Body 中文 \u{1F600}");
+    let s = out.subject.as_ref().unwrap();
+    let b = out.body.as_ref().unwrap();
+    assert_ne!(s.occurrence_index, b.occurrence_index);
+    // Citation consistency: indices point at root occurrences with matching IDs.
+    assert_eq!(inv.occurrences[s.occurrence_index].property_id, 0x0037);
+    assert_eq!(inv.occurrences[b.occurrence_index].property_id, 0x1000);
+    assert!(
+        inv.occurrences[s.occurrence_index].owner == "/"
+            && inv.occurrences[b.occurrence_index].owner == "/"
+    );
+    assert!(
+        inv.occurrences[s.occurrence_index].property_type == 0x001F
+            && inv.occurrences[b.occurrence_index].property_type == 0x001F
+    );
+    // Body alone and subject alone.
+    let only_body = text_of(&build_text_fixture(vec![prop(0x1000, "only body")], vec![])).unwrap();
+    assert!(only_body.subject.is_none() && only_body.body.as_ref().unwrap().value == "only body");
+    let only_subj = text_of(&build_text_fixture(
+        vec![prop(0x0037, "only subject")],
+        vec![],
+    ))
+    .unwrap();
+    assert!(
+        only_subj.body.is_none() && only_subj.subject.as_ref().unwrap().value == "only subject"
+    );
+    let with_other_body = text_of(&build_text_fixture(
+        vec![
+            prop(0x1000, "plain"),
+            prop(0x1013, "<p>other representation</p>"),
+        ],
+        vec![],
+    ))
+    .unwrap();
+    assert_eq!(with_other_body.body.unwrap().value, "plain");
+}
+#[test]
+fn message_text_absent_and_non_root_same_ids_do_not_count() {
+    let bytes = root_only(vec![fixed_entry(0x0039_0003, [0; 8])]);
+    let out = text_of(&bytes).unwrap();
+    assert_eq!(out, MessageText::default());
+    let bytes = build_text_fixture(
+        vec![],
+        vec![
+            (
+                "/__recip_version1.0_#00000000",
+                vec![prop(0x0037, "recip subject"), prop(0x1000, "recip body")],
+            ),
+            (
+                "/__attach_version1.0_#00000000",
+                vec![prop(0x0037, "attach subject"), prop(0x1000, "attach body")],
+            ),
+        ],
+    );
+    assert_eq!(text_of(&bytes).unwrap(), MessageText::default());
+}
+#[test]
+fn message_text_unsupported_and_malformed_are_errors() {
+    // String8 subject / body.
+    let b = build_text_fixture(
+        vec![Prop {
+            pid: 0x0037,
+            typ: 0x001E,
+            stream: b"x\0".to_vec(),
+        }],
+        vec![],
+    );
+    assert!(text_of(&b).is_err());
+    let b = build_text_fixture(
+        vec![Prop {
+            pid: 0x1000,
+            typ: 0x001E,
+            stream: b"x\0".to_vec(),
+        }],
+        vec![],
+    );
+    assert!(text_of(&b).is_err());
+    // Malformed body: no final NUL.
+    let b = build_text_fixture(
+        vec![Prop {
+            pid: 0x1000,
+            typ: 0x001F,
+            stream: utf16le(&['A' as u16]),
+        }],
+        vec![],
+    );
+    assert!(text_of(&b).is_err());
+    // Malformed body: odd length.
+    let b = build_text_fixture(
+        vec![Prop {
+            pid: 0x1000,
+            typ: 0x001F,
+            stream: vec![0x41, 0x00, 0x42],
+        }],
+        vec![],
+    );
+    assert!(text_of(&b).is_err());
+}
+#[test]
+fn message_text_verifies_inventory_even_when_neither_field_exists() {
+    let bytes = root_only(vec![fixed_entry(0x0039_0003, [0; 8])]);
+    let mut inv = inventory(&bytes, &Limits::default()).unwrap();
+    inv.occurrences[0].flags = 0xDEAD_BEEF; // forged
+    assert!(message_text(&bytes, &inv, &Limits::default()).is_err());
+    // Stale: inventory from different bytes.
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let other = build_text_fixture(vec![prop(0x0037, "other")], vec![]);
+    assert!(message_text(&other, &inv, &Limits::default()).is_err());
+    // Present field + forged inventory also errors (no partial return).
+    let bytes = build_text_fixture(vec![prop(0x0037, "s")], vec![]);
+    let mut inv = inventory(&bytes, &Limits::default()).unwrap();
+    inv.occurrences[0].declared_size = Some(9999);
+    assert!(message_text(&bytes, &inv, &Limits::default()).is_err());
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let limits = Limits {
+        max_input_bytes: 1,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        message_text(&bytes, &inv, &limits),
+        Err(EvidenceError::LimitExceeded { .. })
+    ));
 }
