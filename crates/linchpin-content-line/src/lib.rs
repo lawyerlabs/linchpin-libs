@@ -76,6 +76,7 @@ pub enum ParseError {
     },
     TooManyPhysicalLines {
         limit: usize,
+        /// Number observed at the first excess; further lines are not read.
         actual: usize,
     },
     UnfoldedLineTooLong {
@@ -163,14 +164,14 @@ fn physical_lines<'a>(
         if line.contains('\n') || line.contains('\r') {
             return Err(malformed(out.len() + 1, "bare CR or LF in line"));
         }
+        if out.len() >= limits.max_physical_lines {
+            return Err(ParseError::TooManyPhysicalLines {
+                limit: limits.max_physical_lines,
+                actual: out.len() + 1,
+            });
+        }
         out.push((out.len() + 1, line));
         rest = &rest[pos + 2..];
-    }
-    if out.len() > limits.max_physical_lines {
-        return Err(ParseError::TooManyPhysicalLines {
-            limit: limits.max_physical_lines,
-            actual: out.len(),
-        });
     }
     Ok(out)
 }
