@@ -60,9 +60,10 @@ fn malformed_is_error_not_skipped() {
         parse(b"\xff", &Limits::default()),
         Err(ParseError::InvalidUtf8)
     );
+    // A leading BOM is an encoding marker, not field data or an error.
     assert_eq!(
-        parse(b"\xef\xbb\xbfa", &Limits::default()),
-        Err(ParseError::UnexpectedBom)
+        parse(b"\xef\xbb\xbfa", &Limits::default()).expect("bom parse")[0].cells,
+        ["a"]
     );
     assert_eq!(
         parse(b"\"a\nb\",\"unterminated", &Limits::default()),
@@ -71,6 +72,50 @@ fn malformed_is_error_not_skipped() {
     assert_eq!(
         parse(b"a,\"x\0y\"", &Limits::default()),
         Err(ParseError::ControlCharacter { line: 1 })
+    );
+}
+
+#[test]
+fn leading_bom_preserves_lines_fields_and_interior_feff() {
+    // BOM-only behaves like empty input.
+    assert!(
+        parse(b"\xef\xbb\xbf", &Limits::default())
+            .expect("bom only")
+            .is_empty()
+    );
+    let r = parse(
+        b"\xef\xbb\xbfa,\"x\ny\"\r\nb,\xef\xbb\xbfc",
+        &Limits::default(),
+    )
+    .expect("bom parse");
+    assert_eq!(r[0].cells, ["a", "x\ny"]);
+    assert_eq!(r[1].cells, ["b", "\u{feff}c"]); // interior U+FEFF kept
+    assert_eq!(lines(&r), [(1, 2), (3, 3)]);
+    // Quoted first field after BOM.
+    let r = parse(b"\xef\xbb\xbf\"a,b\",c", &Limits::default()).expect("quoted");
+    assert_eq!(r[0].cells, ["a,b", "c"]);
+    assert_eq!(lines(&r), [(1, 1)]);
+    // Invalid UTF-8 after a BOM is still rejected.
+    assert_eq!(
+        parse(b"\xef\xbb\xbf\xff", &Limits::default()),
+        Err(ParseError::InvalidUtf8)
+    );
+}
+
+#[test]
+fn bom_counts_toward_input_limit() {
+    let lim = Limits {
+        max_input_bytes: 3,
+        ..Default::default()
+    };
+    assert!(matches!(
+        parse(b"\xef\xbb\xbfa", &lim),
+        Err(ParseError::InputTooLarge { .. })
+    ));
+    assert!(
+        parse(b"\xef\xbb\xbf", &lim)
+            .expect("bom only within limit")
+            .is_empty()
     );
 }
 
