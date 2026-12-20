@@ -46,6 +46,10 @@ impl Pipeline {
         PipelineBuilder::default()
     }
 
+    pub fn fail_mode(&self) -> FailMode {
+        self.fail_mode
+    }
+
     /// Run all stages in order. Returns the decision and the request as
     /// last rewritten (the original on `Block`).
     pub fn run(&self, request: GuardRequest) -> (Decision, GuardRequest) {
