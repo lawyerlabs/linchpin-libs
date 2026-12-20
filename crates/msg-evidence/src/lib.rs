@@ -9,10 +9,10 @@
 //! single strict `decode_ptyp_string` subset below. It decodes no dates, no
 //! timezones and makes no `.eml` parity claim.
 //!
-//! `message_text` is the only field-semantic adapter: it maps exactly two
-//! MS-OXPROPS property IDs at the root owner to strict `PtypString` values,
-//! retaining each occurrence index for citation via the verified inventory.
-//! See its docs for source URLs and strict limitations.
+//! `message_text` and `recipient_properties` are the only field-semantic
+//! adapters: they map a fixed set of MS-OXPROPS property IDs to strict
+//! values, retaining each occurrence index for citation via the verified
+//! inventory. See their docs for scope and strict limitations.
 //!
 //! Scope: property streams (`__properties_version1.0`) of the top-level
 //! message, recipient and attachment storages, plus a raw entry inventory.
@@ -419,6 +419,49 @@ pub fn inventory(input: &[u8], limits: &Limits) -> Result<Inventory, EvidenceErr
             "missing root property stream".to_owned(),
         ));
     }
+    // Every direct-root recipient storage is a candidate even when it has
+    // no occurrences: a malformed name or a missing property stream is an
+    // error, never a silent omission.
+    let stream_paths: HashSet<&str> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::Stream)
+        .map(|e| e.path.as_str())
+        .collect();
+    for entry in &entries {
+        const RECIP_PREFIX: &str = "/__recip_version1.0_";
+        if entry.kind != EntryKind::Storage
+            || !entry
+                .path
+                .get(..RECIP_PREFIX.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(RECIP_PREFIX))
+        {
+            continue;
+        }
+        if entry.path.matches('/').count() != 1 {
+            continue; // nested storages are not direct-root recipients
+        }
+        let Some(suffix) = entry.path.strip_prefix(RECIP_PREFIX) else {
+            return Err(EvidenceError::Malformed(
+                "unsupported recipient storage name casing".to_owned(),
+            ));
+        };
+        if !(suffix.len() == 9
+            && suffix.starts_with('#')
+            && suffix[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(EvidenceError::Malformed(format!(
+                "malformed recipient storage name {:?}: expected /__recip_version1.0_#<8 hex>",
+                entry.path
+            )));
+        }
+        let prop_path = format!("{}/{}", entry.path, PROP_STREAM);
+        if !stream_paths.contains(prop_path.as_str()) {
+            return Err(EvidenceError::Malformed(format!(
+                "recipient storage {} missing {PROP_STREAM} stream",
+                entry.path
+            )));
+        }
+    }
     let mut occurrences = Vec::new();
     for path in &prop_streams {
         let owner = match path.rfind('/') {
@@ -583,6 +626,10 @@ pub fn decode_ptyp_string(
     let occ = inv.occurrences.get(occurrence_index).ok_or_else(|| {
         EvidenceError::Malformed(format!("occurrence index {occurrence_index} out of range"))
     })?;
+    decode_ptyp_string_bytes(occ, &bytes)
+}
+
+fn decode_ptyp_string_bytes(occ: &Occurrence, bytes: &[u8]) -> Result<String, EvidenceError> {
     let bad = |m: &str| EvidenceError::Malformed(format!("PtypString occurrence: {m}"));
     if occ.property_type != 0x001F {
         return Err(bad(&format!(
@@ -744,6 +791,134 @@ pub fn message_text(
                 occurrence_index: idx,
             });
         }
+    }
+    Ok(out)
+}
+
+/// PidTagRecipientType (MS-OXPROPS): recipient role, type PtypInteger32.
+pub const PID_TAG_RECIPIENT_TYPE: u16 = 0x0C15;
+/// PidTagDisplayName (MS-OXPROPS): type PtypString.
+pub const PID_TAG_DISPLAY_NAME: u16 = 0x3001;
+/// PidTagAddressType (MS-OXPROPS): type PtypString.
+pub const PID_TAG_ADDRESS_TYPE: u16 = 0x3002;
+/// PidTagEmailAddress (MS-OXPROPS): type PtypString.
+pub const PID_TAG_EMAIL_ADDRESS: u16 = 0x3003;
+/// PidTagSmtpAddress (MS-OXPROPS): type PtypString.
+pub const PID_TAG_SMTP_ADDRESS: u16 = 0x39FE;
+
+/// Raw `PidTagRecipientType` value plus its exact `Inventory::occurrences`
+/// index. Values 1, 2 and 3 are the spec's To/Cc/Bcc codes; any other raw
+/// value is retained as-is with no invented meaning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipientType {
+    pub value: u32,
+    pub occurrence_index: usize,
+}
+
+/// One direct-root recipient storage's extracted properties. Every such
+/// storage yields one entry, including storages with zero occurrences.
+/// Missing properties are `None`; present-but-wrong-type or malformed
+/// properties are errors (see [`recipient_properties`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecipientProperties {
+    pub storage_path: String,
+    pub recipient_type: Option<RecipientType>,
+    pub display_name: Option<TextField>,
+    pub address_type: Option<TextField>,
+    pub email_address: Option<TextField>,
+    pub smtp_address: Option<TextField>,
+}
+
+/// Extract the five verified recipient properties for every direct-root
+/// recipient storage (`/__recip_version1.0_#<8 hex>`), in inventory entry
+/// order, one entry per distinct storage path.
+///
+/// Strict limitations: the entire inventory is verified against `input`
+/// under `limits` before anything is returned, including when there are
+/// no recipients. `PidTagRecipientType` must be `PtypInteger32`
+/// (`0x0003`); the other four must be strictly decodable `PtypString`
+/// (including rejecting `PtypString8` `0x001E`). Header counts are not
+/// verified, and no address identity, SMTP equivalence, sender or
+/// completeness is inferred. No `.eml` parity is claimed.
+pub fn recipient_properties(
+    input: &[u8],
+    inv: &Inventory,
+    limits: &Limits,
+) -> Result<Vec<RecipientProperties>, EvidenceError> {
+    if inventory(input, limits)? != *inv {
+        return Err(EvidenceError::Malformed(
+            "supplied inventory does not regenerate from input".to_owned(),
+        ));
+    }
+    let mut comp = CompoundFile::open_strict(Cursor::new(input)).map_err(io_err)?;
+    let mut by_owner: HashMap<&str, Vec<(usize, &Occurrence)>> = HashMap::new();
+    for (idx, occ) in inv.occurrences.iter().enumerate() {
+        by_owner
+            .entry(occ.owner.as_str())
+            .or_default()
+            .push((idx, occ));
+    }
+    let mut out = Vec::new();
+    for entry in &inv.entries {
+        if entry.kind != EntryKind::Storage
+            || !entry.path.starts_with("/__recip_version1.0_")
+            || entry.path.matches('/').count() != 1
+        {
+            continue;
+        }
+        let mut rec = RecipientProperties {
+            storage_path: entry.path.clone(),
+            ..Default::default()
+        };
+        for &(idx, occ) in by_owner.get(entry.path.as_str()).into_iter().flatten() {
+            match occ.property_id {
+                PID_TAG_RECIPIENT_TYPE => {
+                    if occ.property_type != 0x0003 {
+                        return Err(EvidenceError::Malformed(format!(
+                            "PidTagRecipientType in {}: type {:04X} is not PtypInteger32 (0003)",
+                            entry.path, occ.property_type
+                        )));
+                    }
+                    let raw = occ.fixed_raw.ok_or_else(|| {
+                        EvidenceError::Malformed(format!(
+                            "PidTagRecipientType in {}: missing inline value",
+                            entry.path
+                        ))
+                    })?;
+                    rec.recipient_type = Some(RecipientType {
+                        value: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                        occurrence_index: idx,
+                    });
+                }
+                PID_TAG_DISPLAY_NAME
+                | PID_TAG_ADDRESS_TYPE
+                | PID_TAG_EMAIL_ADDRESS
+                | PID_TAG_SMTP_ADDRESS => {
+                    if occ.property_type != 0x001F
+                        || occ.locator.offset != 0
+                        || Some(occ.locator.len) != occ.stream_len
+                    {
+                        return Err(EvidenceError::Malformed(
+                            "recipient text is not a complete PtypString stream".to_owned(),
+                        ));
+                    }
+                    let bytes = read_stream(&mut comp, &occ.locator.stream_path, limits)?;
+                    let value = decode_ptyp_string_bytes(occ, &bytes)?;
+                    let field = TextField {
+                        value,
+                        occurrence_index: idx,
+                    };
+                    match occ.property_id {
+                        PID_TAG_DISPLAY_NAME => rec.display_name = Some(field),
+                        PID_TAG_ADDRESS_TYPE => rec.address_type = Some(field),
+                        PID_TAG_EMAIL_ADDRESS => rec.email_address = Some(field),
+                        _ => rec.smtp_address = Some(field),
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(rec);
     }
     Ok(out)
 }

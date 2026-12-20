@@ -1,7 +1,7 @@
 use cfb::CompoundFile;
 use msg_evidence::{
-    EntryKind, EvidenceError, Limits, MessageText, checked_stream_slice, decode_ptyp_string,
-    inventory, message_text, resolve_occurrence, verify,
+    EntryKind, EvidenceError, Limits, MessageText, RecipientProperties, checked_stream_slice,
+    decode_ptyp_string, inventory, message_text, recipient_properties, resolve_occurrence, verify,
 };
 use std::io::{Cursor, Write};
 
@@ -740,4 +740,289 @@ fn message_text_verifies_inventory_even_when_neither_field_exists() {
         message_text(&bytes, &inv, &limits),
         Err(EvidenceError::LimitExceeded { .. })
     ));
+}
+
+// --- recipient_properties ---
+struct RE {
+    pid: u16,
+    typ: u16,
+    fixed: Option<[u8; 8]>,
+    stream: Option<Vec<u8>>,
+}
+fn re_int(pid: u16, v: u32) -> RE {
+    let mut f = [0u8; 8];
+    f[..4].copy_from_slice(&v.to_le_bytes());
+    RE {
+        pid,
+        typ: 0x0003,
+        fixed: Some(f),
+        stream: None,
+    }
+}
+fn re_str(pid: u16, text: &str) -> RE {
+    RE {
+        pid,
+        typ: 0x001F,
+        fixed: None,
+        stream: Some(utf16_stream(text)),
+    }
+}
+fn re_raw(pid: u16, typ: u16, stream: Vec<u8>) -> RE {
+    RE {
+        pid,
+        typ,
+        fixed: None,
+        stream: Some(stream),
+    }
+}
+/// Root empty + given storages (recip/attach/root handled by caller via path).
+fn build_storages(children: Vec<(&str, Vec<RE>)>) -> Vec<u8> {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    put(&mut comp, "/__properties_version1.0", &[0u8; 32]);
+    for (storage, props) in &children {
+        comp.create_storage(storage).unwrap();
+        let mut cp = vec![0u8; 8];
+        for p in props {
+            let tag = (p.pid as u32) << 16 | p.typ as u32;
+            match (&p.fixed, &p.stream) {
+                (Some(f), _) => cp.extend_from_slice(&fixed_entry(tag, *f)),
+                (_, Some(s)) => cp.extend_from_slice(&var_entry(
+                    tag,
+                    s.len() as u32 + if p.typ == 0x001E { 1 } else { 2 },
+                )),
+                _ => panic!("entry needs value"),
+            }
+        }
+        put(
+            &mut comp,
+            &format!("{storage}/__properties_version1.0"),
+            &cp,
+        );
+        for p in props {
+            if let Some(s) = &p.stream {
+                let tag = (p.pid as u32) << 16 | p.typ as u32;
+                put(&mut comp, &format!("{storage}/__substg1.0_{tag:08X}"), s);
+            }
+        }
+    }
+    comp.into_inner().into_inner()
+}
+fn recips(bytes: &[u8]) -> Result<Vec<RecipientProperties>, EvidenceError> {
+    let inv = inventory(bytes, &Limits::default()).expect("inventory should succeed");
+    recipient_properties(bytes, &inv, &Limits::default())
+}
+fn recips_forged(bytes: &[u8]) -> bool {
+    let mut inv = inventory(bytes, &Limits::default()).unwrap();
+    if let Some(o) = inv.occurrences.first_mut() {
+        o.flags = 0xDEAD_BEEF;
+    }
+    matches!(recipient_properties(bytes, &inv, &Limits::default()), Err(EvidenceError::Malformed(message)) if message == "supplied inventory does not regenerate from input")
+}
+#[test]
+fn recipients_two_distinct_duplicate_display_roles_and_missing() {
+    let bytes = build_storages(vec![
+        (
+            "/__recip_version1.0_#00000000",
+            vec![
+                re_int(0x0C15, 1),
+                re_str(0x3001, "Same"),
+                re_str(0x3002, "SMTP"),
+                re_str(0x3003, "a@example.test"),
+                re_str(0x39FE, "a@example.test"),
+            ],
+        ),
+        (
+            "/__recip_version1.0_#00000001",
+            vec![
+                re_int(0x0C15, 2),
+                re_str(0x3001, "Same"),
+                re_str(0x3002, "EX"),
+                re_str(0x3003, "b"),
+            ],
+        ), // no smtp
+        (
+            "/__recip_version1.0_#00000002",
+            vec![re_int(0x0C15, 3), re_str(0x3001, "C")],
+        ),
+        (
+            "/__recip_version1.0_#00000003",
+            vec![re_int(0x0C15, 99), re_str(0x3001, "Unknown")],
+        ),
+        (
+            "/__recip_version1.0_#00000004",
+            vec![re_str(0x3001, "NoRole")],
+        ), // missing role
+        ("/__recip_version1.0_#00000005", vec![]), // zero occurrences
+    ]);
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let out = recipient_properties(&bytes, &inv, &Limits::default()).unwrap();
+    assert_eq!(out.len(), 6);
+    assert_eq!(out[0].recipient_type.as_ref().unwrap().value, 1);
+    assert_eq!(out[1].recipient_type.as_ref().unwrap().value, 2);
+    assert_eq!(out[2].recipient_type.as_ref().unwrap().value, 3);
+    assert_eq!(out[3].recipient_type.as_ref().unwrap().value, 99); // raw retained
+    assert!(out[4].recipient_type.is_none());
+    assert_eq!(out[0].display_name.as_ref().unwrap().value, "Same");
+    assert_eq!(out[1].display_name.as_ref().unwrap().value, "Same");
+    assert_ne!(
+        out[0].display_name.as_ref().unwrap().occurrence_index,
+        out[1].display_name.as_ref().unwrap().occurrence_index
+    );
+    assert_eq!(
+        out[0].smtp_address.as_ref().unwrap().value,
+        "a@example.test"
+    );
+    assert!(out[1].smtp_address.is_none());
+    assert_eq!(out[1].email_address.as_ref().unwrap().value, "b");
+    assert_eq!(
+        out[5],
+        RecipientProperties {
+            storage_path: "/__recip_version1.0_#00000005".into(),
+            ..Default::default()
+        }
+    );
+    // occurrence indices point at matching owners/ids
+    for r in &out {
+        if let Some(role) = &r.recipient_type {
+            let occurrence = &inv.occurrences[role.occurrence_index];
+            assert_eq!(occurrence.owner, r.storage_path);
+            assert_eq!(occurrence.property_id, 0x0C15);
+            let bytes = resolve_occurrence(&bytes, &inv, role.occurrence_index, &Limits::default())
+                .unwrap();
+            assert_eq!(
+                u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                role.value
+            );
+        }
+        for (property_id, field) in [
+            (0x3001, &r.display_name),
+            (0x3002, &r.address_type),
+            (0x3003, &r.email_address),
+            (0x39FE, &r.smtp_address),
+        ] {
+            if let Some(field) = field {
+                assert_eq!(
+                    inv.occurrences[field.occurrence_index].owner,
+                    r.storage_path
+                );
+                assert_eq!(
+                    inv.occurrences[field.occurrence_index].property_id,
+                    property_id
+                );
+                assert_eq!(
+                    decode_ptyp_string(&bytes, &inv, field.occurrence_index, &Limits::default())
+                        .unwrap(),
+                    field.value
+                );
+            }
+        }
+    }
+}
+#[test]
+fn recipients_ignore_root_and_attachment_same_ids() {
+    let root = root_only(vec![fixed_entry(0x0C15_0003, [1, 0, 0, 0, 0, 0, 0, 0])]);
+    assert!(recips(&root).unwrap().is_empty());
+    let bytes = build_storages(vec![
+        (
+            "/__attach_version1.0_#00000000",
+            vec![re_int(0x0C15, 1), re_str(0x3001, "Attach")],
+        ),
+        (
+            "/__recip_version1.0_#00000000",
+            vec![re_str(0x3001, "Real")],
+        ),
+    ]);
+    let out = recips(&bytes).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].display_name.as_ref().unwrap().value, "Real");
+}
+#[test]
+fn recipients_wrong_type_and_string8_are_errors_but_inventory_ok() {
+    for child in [
+        vec![RE {
+            pid: 0x0C15,
+            typ: 0x0004,
+            fixed: Some([0; 8]),
+            stream: None,
+        }],
+        vec![RE {
+            pid: 0x0C15,
+            typ: 0x001F,
+            fixed: None,
+            stream: Some(utf16_stream("1")),
+        }],
+        vec![re_raw(0x3001, 0x001E, b"x\0".to_vec())],
+        vec![RE {
+            pid: 0x3001,
+            typ: 0x0003,
+            fixed: Some([0; 8]),
+            stream: None,
+        }],
+        vec![re_raw(0x39FE, 0x001F, vec![0x41, 0x00])],
+    ] {
+        let bytes = build_storages(vec![("/__recip_version1.0_#00000000", child)]);
+        assert!(
+            inventory(&bytes, &Limits::default()).is_ok(),
+            "inventory should succeed for wrong-type case"
+        );
+        assert!(recips(&bytes).is_err());
+    }
+}
+#[test]
+fn recipients_missing_prop_stream_and_malformed_name_error() {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    put(&mut comp, "/__properties_version1.0", &[0u8; 32]);
+    comp.create_storage("/__recip_version1.0_#00000000")
+        .unwrap();
+    let bytes = comp.into_inner().into_inner();
+    assert!(inventory(&bytes, &Limits::default()).is_err());
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    put(&mut comp, "/__properties_version1.0", &[0u8; 32]);
+    comp.create_storage("/__recip_version1.0_bad").unwrap();
+    let bytes = comp.into_inner().into_inner();
+    assert!(inventory(&bytes, &Limits::default()).is_err());
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    put(&mut comp, "/__properties_version1.0", &[0u8; 32]);
+    comp.create_storage("/__RECIP_version1.0_#00000000")
+        .unwrap();
+    put(
+        &mut comp,
+        "/__RECIP_version1.0_#00000000/__properties_version1.0",
+        &[0u8; 8],
+    );
+    assert!(inventory(&comp.into_inner().into_inner(), &Limits::default()).is_err());
+}
+#[test]
+fn recipients_verify_even_when_no_recipients() {
+    let bytes = root_only(vec![fixed_entry(0x0039_0003, [0; 8])]);
+    assert_eq!(recips(&bytes).unwrap(), Vec::<RecipientProperties>::new());
+    assert!(recips_forged(&bytes));
+    // stale inventory
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let other = build_storages(vec![(
+        "/__recip_version1.0_#00000000",
+        vec![re_str(0x3001, "x")],
+    )]);
+    assert!(recipient_properties(&other, &inv, &Limits::default()).is_err());
+}
+#[test]
+fn recipients_forged_inventory_errors() {
+    let bytes = build_storages(vec![(
+        "/__recip_version1.0_#00000000",
+        vec![re_str(0x3001, "x")],
+    )]);
+    assert!(recips_forged(&bytes));
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    for change in 0..3 {
+        let mut forged = inv.clone();
+        let loc = &mut forged.occurrences[0].locator;
+        match change {
+            0 => loc.offset += 1,
+            1 => loc.len += 1,
+            _ => loc.stream_path.push_str("_other"),
+        }
+        assert!(
+            matches!(recipient_properties(&bytes, &forged, &Limits::default()), Err(EvidenceError::Malformed(message)) if message == "supplied inventory does not regenerate from input")
+        );
+    }
 }

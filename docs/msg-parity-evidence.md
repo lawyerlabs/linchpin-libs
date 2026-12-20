@@ -48,7 +48,23 @@ claim beyond what the checks below actually do.
   resolver for one stream slice. `resolve_occurrence` regenerates the
   inventory first and refuses forged or stale inventories before resolving
   an occurrence.
-- `message_text` is the only field-semantic adapter: root-owner
+- `recipient_properties` extracts, per direct-root recipient storage
+  (one entry per storage, including zero-occurrence storages), raw
+  `PidTagRecipientType` `0x0C15` (`PtypInteger32`, raw `u32` retained —
+  1/2/3 are To/Cc/Bcc, other values have no invented meaning) and
+  `PtypString` `PidTagDisplayName` `0x3001`, `PidTagAddressType` `0x3002`,
+  `PidTagEmailAddress` `0x3003`, `PidTagSmtpAddress` `0x39FE`, each with
+  its exact occurrence index. Missing fields are `None`; present but
+  wrong-type/String8/malformed values are errors. The whole inventory
+  is verified first, even with no recipients. A recipient storage
+  missing its property stream, or with a malformed name, is an inventory
+  error. Header counts are not verified; no address identity, SMTP
+  equivalence, sender or completeness is inferred, and no graph/parity
+  claim is made. Recipient extraction verifies the inventory once and
+  reads each selected occurrence once from the same immutable input. The
+  verified inventory's cumulative referenced-stream limit covers these
+  selected streams; it does not qualify the compound-file engine itself.
+- `message_text` is the only other field-semantic adapter: root-owner
   PidTagSubject `0x0037` and PidTagBody `0x1000` only, each strictly
   decoded via `decode_ptyp_string` and returned with its exact
   occurrence index. The entire inventory is verified first (including
@@ -75,6 +91,12 @@ claim beyond what the checks below actually do.
 
 ## Sources verified 2026-12-20 (public Microsoft specs)
 
+- [Recipient type](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/b716fab4-1bb3-4a31-8e04-689f8239981e),
+  [display name](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/38f57312-b4b1-4885-83e6-200fe0018154),
+  [address type](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/13dc0b87-00df-44da-8e88-18fdb1ae2906),
+  [email address](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/7aaa3dcd-cba2-4d2c-a84c-9c9d4f309159),
+  [SMTP address](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/f887c8e4-2081-4472-83a5-238b402ff046), and
+  [recipient roles](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxcmail/5179c41a-75c9-46da-b7fa-b9da6783cc0a).
 - MS-OXMSG 2.1.3 (variable-length/stream-backed list), 2.4.1
   (property-stream headers), 2.4.2.1 (flags) and 2.4.2.2 (Size semantics).
 - MS-OXCDATA 2.11.1 (property-type widths/values).
