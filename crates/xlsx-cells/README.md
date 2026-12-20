@@ -17,10 +17,12 @@ to a date. The style can also represent a time or duration, and style
 classification follows the underlying reader. Recognized explicit ISO date
 cells are rejected because their original time-zone offset may be lost.
 
-The underlying reader does not preserve every source cell type: for example,
-an invalid Boolean can become empty and an invalid ISO date can become text.
-This reader cannot detect all such damage. It must not be treated as a complete
-validation of typed cells, or qualified for production ingestion on that basis.
+The underlying reader does not preserve every source cell type. A bounded
+second pass checks source cell types and rejects explicit date cells, malformed
+Boolean and numeric values, invalid shared-string indices, and ambiguous
+worksheet paths. It also rejects some valid XML constructs it cannot compare
+reliably with the underlying reader. This is not a complete validation of
+typed cells or evidence that the reader is qualified for production ingestion.
 
 The reader limits input, workbook cells and output text in addition to
 per-document archive and memory limits. Only XLSX is supported; XLS, XLSB,
