@@ -1200,6 +1200,143 @@ fn message_times_forged_stale_locator_and_limits() {
     assert_eq!(times_of(&bytes).unwrap(), MessageTimes::default());
 }
 
+// --- filetime_to_utc / message_times_utc ---
+use msg_evidence::{FileTimeError, RawFileTime, filetime_to_utc, message_times_utc};
+const EPOCH_TICKS: u64 = 116_444_736_000_000_000; // 1970-01-01T00:00:00Z
+#[test]
+fn filetime_to_utc_epoch_both_sides_and_subsecond() {
+    let at = |ticks: u64, idx: usize| {
+        filetime_to_utc(&RawFileTime {
+            ticks,
+            occurrence_index: idx,
+        })
+        .unwrap()
+    };
+    assert_eq!(at(EPOCH_TICKS, 3).utc.timestamp(), 0);
+    assert_eq!(at(EPOCH_TICKS, 3).utc.timestamp_subsec_nanos(), 0);
+    assert_eq!(at(EPOCH_TICKS, 3).occurrence_index, 3);
+    assert_eq!(at(EPOCH_TICKS - 10_000_000, 0).utc.timestamp(), -1); // 1969-12-31T23:59:59Z
+    assert_eq!(at(EPOCH_TICKS - 1, 0).utc.timestamp(), -1);
+    assert_eq!(
+        at(EPOCH_TICKS - 1, 0).utc.timestamp_subsec_nanos(),
+        999_999_900
+    );
+    assert_eq!(at(EPOCH_TICKS + 1, 1).utc.timestamp_subsec_nanos(), 100); // exact 100ns
+    assert_eq!(
+        at(EPOCH_TICKS + 9_999_999, 2).utc.timestamp_subsec_nanos(),
+        999_999_900
+    );
+    assert_eq!(at(EPOCH_TICKS + 10_000_000, 4).utc.timestamp(), 1);
+}
+#[test]
+fn filetime_to_utc_sentinels_and_out_of_range() {
+    assert_eq!(
+        filetime_to_utc(&RawFileTime {
+            ticks: 0,
+            occurrence_index: 0
+        }),
+        Err(FileTimeError::Zero {
+            occurrence_index: 0
+        })
+    );
+    assert_eq!(
+        filetime_to_utc(&RawFileTime {
+            ticks: u64::MAX,
+            occurrence_index: 0
+        }),
+        Err(FileTimeError::Max {
+            occurrence_index: 0
+        })
+    );
+    // u64::MAX-1 is representable in chrono: assert Ok, not OutOfRange.
+    let near_max = filetime_to_utc(&RawFileTime {
+        ticks: u64::MAX - 1,
+        occurrence_index: 7,
+    })
+    .unwrap();
+    assert_eq!(near_max.occurrence_index, 7);
+    assert!(near_max.utc.timestamp() > 0);
+    // No other u64 tick is OutOfRange: max u64 ticks map to ~1.84e12s,
+    // below chrono's maximum timestamp, so OutOfRange is defensive only.
+    assert_eq!(
+        filetime_to_utc(&RawFileTime {
+            ticks: 1,
+            occurrence_index: 0
+        })
+        .unwrap()
+        .utc
+        .timestamp(),
+        -11_644_473_600
+    );
+}
+#[test]
+fn message_times_utc_preserves_sources_indices_and_absence() {
+    let bytes = build_time_fixture(
+        vec![
+            time_entry(0x0039, EPOCH_TICKS - 10_000_000),
+            time_entry(0x0E06, EPOCH_TICKS + 1),
+        ],
+        None,
+    );
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let out = message_times_utc(&bytes, &inv, &Limits::default()).unwrap();
+    let sub = out.submission.as_ref().unwrap().as_ref().unwrap();
+    let del = out.delivery.as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(sub.utc.timestamp(), -1);
+    assert_eq!(del.utc.timestamp_subsec_nanos(), 100);
+    assert_ne!(sub.occurrence_index, del.occurrence_index);
+    // Absence is None; present is Some(Ok).
+    let bytes = build_time_fixture(vec![time_entry(0x0E06, EPOCH_TICKS)], None);
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let out = message_times_utc(&bytes, &inv, &Limits::default()).unwrap();
+    assert!(out.submission.is_none());
+    assert!(matches!(out.delivery, Some(Ok(_))));
+    // One sentinel does not hide the other field; raw extractor unchanged.
+    let bytes = build_time_fixture(
+        vec![time_entry(0x0E06, EPOCH_TICKS), time_entry(0x0039, 0)],
+        None,
+    );
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let out = message_times_utc(&bytes, &inv, &Limits::default()).unwrap();
+    let source_index = message_times(&bytes, &inv, &Limits::default())
+        .unwrap()
+        .submission
+        .unwrap()
+        .occurrence_index;
+    assert!(source_index > 0);
+    assert_eq!(
+        out.submission,
+        Some(Err(FileTimeError::Zero {
+            occurrence_index: source_index
+        }))
+    );
+    assert_eq!(
+        out.delivery
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .utc
+            .timestamp(),
+        0
+    );
+    assert_eq!(
+        message_times(&bytes, &inv, &Limits::default())
+            .unwrap()
+            .submission
+            .unwrap()
+            .ticks,
+        0
+    );
+    // Forged inventory remains an EvidenceError, not a per-field error.
+    let mut forged = inv.clone();
+    forged.occurrences[0].locator.offset += 1;
+    assert!(matches!(
+        message_times_utc(&bytes, &forged, &Limits::default()),
+        Err(EvidenceError::Malformed(_))
+    ));
+}
+
 // --- sender_properties ---
 use msg_evidence::{SenderProperties, sender_properties};
 fn senders(bytes: &[u8]) -> Result<SenderProperties, EvidenceError> {
