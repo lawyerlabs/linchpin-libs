@@ -1,0 +1,10 @@
+[package]
+name = "csv-record"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Strict bounded CSV parser returning records with exact 1-based physical line ranges."
+
+[dependencies]
