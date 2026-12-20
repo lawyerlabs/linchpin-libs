@@ -260,3 +260,461 @@ fn limits_are_strict_and_bounded() {
     assert_eq!(l.inflate_ratio, 100);
     assert_eq!(l.embedded_depth, 1);
 }
+
+// --- Source-type validation: hand-built synthetic zips (full XML control) ---
+use std::io::Write as _;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+fn zip_parts(parts: &[(&str, String)]) -> Vec<u8> {
+    let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, content) in parts {
+        w.start_file(
+            *name,
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+        )
+        .unwrap();
+        w.write_all(content.as_bytes()).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+const RT: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+fn workbook_xml(sheets: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="{MAIN}" xmlns:r="{RT}"><sheets>{sheets}</sheets></workbook>"#
+    )
+}
+fn rels_xml(rels: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="{RELS}">{rels}</Relationships>"#
+    )
+}
+fn sheet_xml(body: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="{MAIN}"><sheetData>{body}</sheetData></worksheet>"#
+    )
+}
+fn one_sheet_xlsx(sheet: String, rel_target: &str) -> Vec<u8> {
+    zip_parts(&[
+        (
+            "_rels/.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/officeDocument" Target="xl/workbook.xml"/>"#
+            )),
+        ),
+        (
+            "xl/workbook.xml",
+            workbook_xml(r#"<sheet name="Data" sheetId="1" r:id="rId1"/>"#),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/worksheet" Target="{rel_target}"/>"#
+            )),
+        ),
+        ("xl/worksheets/sheet1.xml", sheet),
+    ])
+}
+fn valid_sheet() -> String {
+    sheet_xml(
+        r#"<row r="1"><c r="A1" t="b"><v>1</v></c><c r="B1"><v>42.5</v></c><c r="C1" t="inlineStr"><is><t>hi</t></is></c><c r="D1"><f>1+1</f><v>2</v></c></row>"#,
+    )
+}
+
+#[test]
+fn source_validation_accepts_valid_and_nonconventional_target() {
+    let wb = read_cells(&one_sheet_xlsx(valid_sheet(), "worksheets/sheet1.xml")).expect("valid");
+    assert_eq!(wb.sheets[0].cells.len(), 4);
+    // Non-conventional name: resolution must follow the relationship, not sheet1.xml.
+    let bytes = zip_parts(&[
+        (
+            "_rels/.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/officeDocument" Target="xl/workbook.xml"/>"#
+            )),
+        ),
+        (
+            "xl/workbook.xml",
+            workbook_xml(r#"<sheet name="Data" sheetId="1" r:id="rId1"/>"#),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/worksheet" Target="../xl/data/primary.xml"/>"#
+            )),
+        ),
+        ("xl/data/primary.xml", valid_sheet()),
+    ]);
+    assert!(read_cells(&bytes).is_ok());
+}
+
+#[test]
+fn source_validation_rejects_invalid_bool_date_numeric_unknown_type() {
+    for (body, label) in [
+        (r#"<row r="1"><c r="A1" t="b"><v>2</v></c></row>"#, "bool 2"),
+        (
+            r#"<row r="1"><c r="A1" t="d"><v>2020-01-01T00:00:00Z</v></c></row>"#,
+            "date",
+        ),
+        (r#"<row r="1"><c r="A1"><v>NaN</v></c></row>"#, "NaN"),
+        (r#"<row r="1"><c r="A1"><v>inf</v></c></row>"#, "inf"),
+        (
+            r#"<row r="1"><c r="A1" t="q"><v>1</v></c></row>"#,
+            "unknown t",
+        ),
+        (
+            r#"<row r="1"><c r="A1" t="s"><v>9</v></c></row>"#,
+            "shared without part",
+        ),
+    ] {
+        let res = read_cells(&one_sheet_xlsx(sheet_xml(body), "worksheets/sheet1.xml"));
+        assert!(res.is_err(), "{label} must be rejected");
+    }
+}
+
+#[test]
+fn source_validation_rejects_shared_index_out_of_range() {
+    let bytes = zip_parts(&[
+        (
+            "_rels/.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/officeDocument" Target="xl/workbook.xml"/>"#
+            )),
+        ),
+        (
+            "xl/workbook.xml",
+            workbook_xml(r#"<sheet name="Data" sheetId="1" r:id="rId1"/>"#),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="{RT}/sharedStrings" Target="sharedStrings.xml"/>"#
+            )),
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            sheet_xml(r#"<row r="1"><c r="A1" t="s"><v>1</v></c></row>"#),
+        ),
+        (
+            "xl/sharedStrings.xml",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="{MAIN}"><si><t>only</t></si></sst>"#
+            ),
+        ),
+    ]);
+    assert!(read_cells(&bytes).is_err());
+}
+
+#[test]
+fn source_validation_rejects_duplicate_missing_and_external_relationships() {
+    // duplicate Id
+    let dup = zip_parts(&[
+        (
+            "_rels/.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/officeDocument" Target="xl/workbook.xml"/>"#
+            )),
+        ),
+        (
+            "xl/workbook.xml",
+            workbook_xml(r#"<sheet name="Data" sheetId="1" r:id="rId1"/>"#),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId1" Type="{RT}/worksheet" Target="worksheets/sheet1.xml"/>"#
+            )),
+        ),
+        ("xl/worksheets/sheet1.xml", valid_sheet()),
+    ]);
+    assert!(read_cells(&dup).is_err());
+    // missing relationship for sheet
+    let missing = zip_parts(&[
+        (
+            "_rels/.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/officeDocument" Target="xl/workbook.xml"/>"#
+            )),
+        ),
+        (
+            "xl/workbook.xml",
+            workbook_xml(r#"<sheet name="Data" sheetId="1" r:id="rId9"/>"#),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/worksheet" Target="worksheets/sheet1.xml"/>"#
+            )),
+        ),
+        ("xl/worksheets/sheet1.xml", valid_sheet()),
+    ]);
+    assert!(read_cells(&missing).is_err());
+    // external target
+    let ext = zip_parts(&[
+        (
+            "_rels/.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/officeDocument" Target="xl/workbook.xml"/>"#
+            )),
+        ),
+        (
+            "xl/workbook.xml",
+            workbook_xml(r#"<sheet name="Data" sheetId="1" r:id="rId1"/>"#),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/worksheet" Target="https://example.invalid/sheet.xml" TargetMode="External"/>"#
+            )),
+        ),
+        ("xl/worksheets/sheet1.xml", valid_sheet()),
+    ]);
+    assert!(read_cells(&ext).is_err());
+}
+
+#[test]
+fn source_validation_rejects_unclosed_and_wrong_namespace() {
+    let unclosed = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="{MAIN}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row>"#
+    );
+    assert!(read_cells(&one_sheet_xlsx(unclosed, "worksheets/sheet1.xml")).is_err());
+    let wrong_ns =
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://example.invalid/not-main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#
+            .to_string();
+    assert!(read_cells(&one_sheet_xlsx(wrong_ns, "worksheets/sheet1.xml")).is_err());
+}
+
+#[test]
+fn source_validation_checks_second_sheet() {
+    let bytes = zip_parts(&[
+        (
+            "_rels/.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/officeDocument" Target="xl/workbook.xml"/>"#
+            )),
+        ),
+        (
+            "xl/workbook.xml",
+            workbook_xml(
+                r#"<sheet name="One" sheetId="1" r:id="rId1"/><sheet name="Two" sheetId="2" r:id="rId2"/>"#,
+            ),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="{RT}/worksheet" Target="worksheets/sheet2.xml"/>"#
+            )),
+        ),
+        ("xl/worksheets/sheet1.xml", valid_sheet()),
+        (
+            "xl/worksheets/sheet2.xml",
+            sheet_xml(r#"<row r="1"><c r="A1" t="b"><v>yes</v></c></row>"#),
+        ),
+    ]);
+    assert!(read_cells(&bytes).is_err());
+}
+
+#[test]
+fn rejects_different_engine_and_validation_workbooks() {
+    let bytes = zip_parts(&[
+        (
+            "_rels/.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/officeDocument" Target="other/workbook.xml"/>"#
+            )),
+        ),
+        (
+            "xl/workbook.xml",
+            workbook_xml(r#"<sheet name="Data" sheetId="1" r:id="rId1"/>"#),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/worksheet" Target="worksheets/sheet1.xml"/>"#
+            )),
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            sheet_xml(r#"<row r="1"><c r="A1" t="b"><v>2</v></c></row>"#),
+        ),
+        (
+            "other/_rels/workbook.xml.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/worksheet" Target="worksheets/sheet1.xml"/>"#
+            )),
+        ),
+        ("other/worksheets/sheet1.xml", valid_sheet()),
+    ]);
+    assert!(
+        read_cells(&bytes).is_err(),
+        "scanner must not validate a different sheet than the engine reads"
+    );
+}
+
+#[test]
+fn rejects_shared_strings_table_differing_from_engine_fixed_part() {
+    // Engine reads fixed xl/sharedStrings.xml (1 entry); a rel points at a
+    // different table (2 entries). Index 1 is valid only against the rel table.
+    let bytes = zip_parts(&[
+        (
+            "xl/workbook.xml",
+            workbook_xml(r#"<sheet name="Data" sheetId="1" r:id="rId1"/>"#),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="{RT}/sharedStrings" Target="../other/sharedStrings.xml"/>"#
+            )),
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            sheet_xml(r#"<row r="1"><c r="A1" t="s"><v>1</v></c></row>"#),
+        ),
+        (
+            "xl/sharedStrings.xml",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="{MAIN}"><si><t>only</t></si></sst>"#
+            ),
+        ),
+        (
+            "other/sharedStrings.xml",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="{MAIN}"><si><t>a</t></si><si><t>b</t></si></sst>"#
+            ),
+        ),
+    ]);
+    assert!(read_cells(&bytes).is_err());
+}
+
+#[test]
+fn rejects_percent_escaped_and_fallback_worksheet_targets() {
+    let pct = one_sheet_xlsx(valid_sheet(), "worksheets/sheet%31.xml");
+    assert!(read_cells(&pct).is_err());
+    // Resolved part missing: engine would fall back to xl/worksheets/sheet1.xml.
+    let missing = one_sheet_xlsx(valid_sheet(), "worksheets/missing.xml");
+    assert!(read_cells(&missing).is_err());
+}
+
+#[test]
+fn rejects_prefixed_type_attr_invalid_values_and_misplaced_cell() {
+    let prefixed = one_sheet_xlsx(
+        sheet_xml(
+            r#"<row r="1"><c r="A1" x:t="b" xmlns:x="http://example.invalid/x"><v>2</v></c></row>"#,
+        ),
+        "worksheets/sheet1.xml",
+    );
+    assert!(read_cells(&prefixed).is_err());
+    let cdata = one_sheet_xlsx(
+        sheet_xml(r#"<row r="1"><c r="A1"><v><![CDATA[1]]>bad</v></c></row>"#),
+        "worksheets/sheet1.xml",
+    );
+    assert!(read_cells(&cdata).is_err());
+    let general_ref = one_sheet_xlsx(
+        sheet_xml(r#"<row r="1"><c r="A1"><v>&#49;bad</v></c></row>"#),
+        "worksheets/sheet1.xml",
+    );
+    assert!(read_cells(&general_ref).is_err());
+    let misplaced = one_sheet_xlsx(
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="{MAIN}"><c r="A1"><v>1</v></c></worksheet>"#
+        ),
+        "worksheets/sheet1.xml",
+    );
+    assert!(read_cells(&misplaced).is_err());
+}
+
+#[test]
+fn rejects_shared_index_with_sign() {
+    let bytes = zip_parts(&[
+        (
+            "xl/workbook.xml",
+            workbook_xml(r#"<sheet name="Data" sheetId="1" r:id="rId1"/>"#),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/worksheet" Target="worksheets/sheet1.xml"/>"#
+            )),
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            sheet_xml(r#"<row r="1"><c r="A1" t="s"><v>+0</v></c></row>"#),
+        ),
+        (
+            "xl/sharedStrings.xml",
+            format!(r#"<sst xmlns="{MAIN}"><si><t>text</t></si></sst>"#),
+        ),
+    ]);
+    assert!(read_cells(&bytes).is_err());
+}
+
+#[test]
+fn cell_text_containing_encoding_is_not_an_xml_declaration() {
+    let sheet = sheet_xml(
+        r#"<row r="1"><c r="A1" t="inlineStr"><is><t>encoding="example"</t></is></c></row>"#,
+    )
+    .replace(r#"<?xml version="1.0" encoding="UTF-8"?>"#, "");
+    let bytes = one_sheet_xlsx(sheet, "worksheets/sheet1.xml");
+    let workbook = read_cells(&bytes).expect("ordinary text is accepted");
+    assert_eq!(
+        workbook.sheets[0].cells[0].value,
+        TypedValue::Text("encoding=\"example\"".into())
+    );
+}
+
+#[test]
+fn accepts_boolean_xml_lexical_forms() {
+    let sheet = sheet_xml(
+        r#"<row r="1"><c r="A1" t="b"><v>true</v></c><c r="B1" t="b"><v>false</v></c></row>"#,
+    );
+    let workbook =
+        read_cells(&one_sheet_xlsx(sheet, "worksheets/sheet1.xml")).expect("valid boolean values");
+    assert_eq!(workbook.sheets[0].cells[0].value, TypedValue::Boolean(true));
+    assert_eq!(
+        workbook.sheets[0].cells[1].value,
+        TypedValue::Boolean(false)
+    );
+}
+
+#[test]
+fn accepts_workbook_with_directory_entries() {
+    let bytes = zip_parts(&[
+        ("xl/", String::new()),
+        ("xl/worksheets/", String::new()),
+        (
+            "xl/workbook.xml",
+            workbook_xml(r#"<sheet name="Data" sheetId="1" r:id="rId1"/>"#),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{RT}/worksheet" Target="worksheets/sheet1.xml"/>"#
+            )),
+        ),
+        ("xl/worksheets/sheet1.xml", valid_sheet()),
+    ]);
+    assert!(read_cells(&bytes).is_ok());
+}
+
+#[test]
+fn rejects_error_cell_without_a_value() {
+    let sheet = sheet_xml(r#"<row r="1"><c r="A1" t="e"></c></row>"#);
+    assert!(read_cells(&one_sheet_xlsx(sheet, "worksheets/sheet1.xml")).is_err());
+}
+
+#[test]
+fn preserves_xml_encoded_cell_values() {
+    let sheet = sheet_xml(
+        r#"<row r="1"><c r="A1"><v><![CDATA[1]]></v></c><c r="B1"><v>&#49;</v></c><c r="C1" t="inlineStr"><is><t>A&amp;B</t></is></c></row>"#,
+    );
+    let workbook =
+        read_cells(&one_sheet_xlsx(sheet, "worksheets/sheet1.xml")).expect("encoded values");
+    let cells = &workbook.sheets[0].cells;
+    assert_eq!(cells[0].value, TypedValue::Number(1.0));
+    assert_eq!(cells[1].value, TypedValue::Number(1.0));
+    assert_eq!(cells[2].value, TypedValue::Text("A&B".into()));
+}

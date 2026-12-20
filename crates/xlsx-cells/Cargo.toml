@@ -9,3 +9,5 @@ description = "Bounded, XLSX-only cell reader over office_oxide. Facts only; no 
 
 [dependencies]
 office_oxide = { workspace = true }
+zip = { workspace = true }
+quick-xml = { workspace = true }

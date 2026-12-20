@@ -17,6 +17,8 @@ use office_oxide::xlsx::cell::CellValue;
 use office_oxide::xlsx::workbook::SheetState as EngineSheetState;
 use office_oxide::{Document, DocumentFormat};
 
+mod source_types;
+
 /// Maximum caller-supplied input, checked before any parsing.
 pub const MAX_INPUT_BYTES: usize = 8 << 20;
 const MAX_SHEETS: usize = 128;
@@ -178,6 +180,9 @@ pub fn read_cells(input: &[u8]) -> Result<Workbook, ReadError> {
             reason: "too many sheets or workbook contains unrepresented sheets".into(),
         });
     }
+    // Validate source cell types in the actual resolved worksheet parts;
+    // the engine alone can coerce some invalid source types.
+    source_types::validate_source_types(input, &xlsx.workbook, xlsx.shared_strings.strings.len())?;
 
     let mut sheets = Vec::with_capacity(xlsx.worksheets.len());
     let mut total_cells = 0usize;

@@ -2417,6 +2417,8 @@ name = "xlsx-cells"
 version = "0.1.0"
 dependencies = [
  "office_oxide",
+ "quick-xml",
+ "zip",
 ]
 
 [[package]]
