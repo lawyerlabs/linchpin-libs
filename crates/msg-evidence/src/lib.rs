@@ -1,0 +1,642 @@
+//! Bounded raw inventory of a `.msg` file (a CFB compound file, MS-OXMSG).
+//!
+//! Evidence model: an occurrence is located by logical CFB storage/stream
+//! path + byte offset/length *within that stream* + the SHA-256 of the
+//! complete original bytes. Physical sector offsets are not used. `verify`
+//! regenerates and compares the inventory, including its readability probes.
+//! `checked_stream_slice` separately reads a hash-bound stream slice. The crate
+//! reports raw facts only (paths, offsets, bytes, counts). It decodes no values, no
+//! dates, no timezones, and makes no `.eml` parity claim.
+//!
+//! Scope: property streams (`__properties_version1.0`) of the top-level
+//! message, recipient and attachment storages, plus a raw entry inventory.
+//! Embedded messages, multi-valued properties and unproven property types
+//! are rejected, not inferred. Named-property mapping (`__nameid_version1.0`)
+//! contents, multi-valued element splitting, attachment method semantics
+//! and all value decoding are out of scope and are not inferred.
+//!
+//! Hostile input: input size, entry count, property-stream count and
+//! per-stream read size are checked before / during parsing and returned
+//! as errors. `cfb` exposes no documented chain-cycle or mini-stream
+//! bounds, so those are *not* established here beyond the input-size cap
+//! and `open_strict` rejection; see docs/msg-parity-evidence.md.
+
+#![forbid(unsafe_code)]
+
+use cfb::CompoundFile;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read, Seek, SeekFrom};
+
+pub const PROP_STREAM: &str = "__properties_version1.0";
+
+/// Bounds enforced before/during parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub max_input_bytes: usize,
+    pub max_entries: usize,
+    pub max_property_streams: usize,
+    /// Max bytes read from any single stream (property or value).
+    pub max_stream_bytes: usize,
+    pub max_occurrences: usize,
+    /// Cumulative bytes of referenced value streams probed during `inventory`.
+    pub max_referenced_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_input_bytes: 32 << 20,
+            max_entries: 10_000,
+            max_property_streams: 1_000,
+            max_stream_bytes: 16 << 20,
+            max_occurrences: 100_000,
+            max_referenced_bytes: 32 << 20,
+        }
+    }
+}
+
+/// Absolute caps: caller-supplied limits above these are rejected, so a
+/// caller cannot widen bounds into unbounded allocation.
+pub const MAX_LIMIT_INPUT_BYTES: usize = 256 << 20;
+pub const MAX_LIMIT_ENTRIES: usize = 100_000;
+pub const MAX_LIMIT_PROPERTY_STREAMS: usize = 10_000;
+pub const MAX_LIMIT_STREAM_BYTES: usize = 64 << 20;
+pub const MAX_LIMIT_OCCURRENCES: usize = 1_000_000;
+pub const MAX_LIMIT_REFERENCED_BYTES: usize = 256 << 20;
+
+fn validate_limits(limits: &Limits) -> Result<(), EvidenceError> {
+    let bad = |what: &str, v: usize, cap: usize| -> Result<(), EvidenceError> {
+        if v == 0 || v > cap {
+            return Err(EvidenceError::LimitExceeded {
+                what: format!("{what}={v} outside 1..={cap}"),
+            });
+        }
+        Ok(())
+    };
+    bad(
+        "max_input_bytes",
+        limits.max_input_bytes,
+        MAX_LIMIT_INPUT_BYTES,
+    )?;
+    bad("max_entries", limits.max_entries, MAX_LIMIT_ENTRIES)?;
+    bad(
+        "max_property_streams",
+        limits.max_property_streams,
+        MAX_LIMIT_PROPERTY_STREAMS,
+    )?;
+    bad(
+        "max_stream_bytes",
+        limits.max_stream_bytes,
+        MAX_LIMIT_STREAM_BYTES,
+    )?;
+    bad(
+        "max_occurrences",
+        limits.max_occurrences,
+        MAX_LIMIT_OCCURRENCES,
+    )?;
+    bad(
+        "max_referenced_bytes",
+        limits.max_referenced_bytes,
+        MAX_LIMIT_REFERENCED_BYTES,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryKind {
+    Storage,
+    Stream,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryInfo {
+    pub path: String,
+    pub kind: EntryKind,
+    /// Stream length in bytes; 0 for storages.
+    pub len: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Locator {
+    /// Logical CFB path, e.g. `/__recip_version1.0_#00000000/__substg1.0_3001001F`.
+    pub stream_path: String,
+    /// Byte offset within that stream.
+    pub offset: u64,
+    /// Byte length within that stream.
+    pub len: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Occurrence {
+    /// Owning storage path (`/` for the top-level message).
+    pub owner: String,
+    pub property_id: u16,
+    pub property_type: u16,
+    pub flags: u32,
+    /// Offset of the 16-byte entry within the owning property stream.
+    pub entry_offset: u64,
+    pub locator: Locator,
+    /// `Size` field from the entry, raw (stream-backed only).
+    pub declared_size: Option<u32>,
+    /// Raw 8-byte inline value (fixed-length only); never decoded.
+    pub fixed_raw: Option<[u8; 8]>,
+    /// Stream length from the CFB entry, raw (stream-backed only).
+    /// No correctness assertion is made relating `declared_size` and
+    /// `stream_len`; interpreting their relationship is out of scope.
+    pub stream_len: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inventory {
+    pub file_sha256: String,
+    pub input_len: usize,
+    pub entries: Vec<EntryInfo>,
+    pub occurrences: Vec<Occurrence>,
+}
+
+#[derive(Debug)]
+pub enum EvidenceError {
+    LimitExceeded { what: String },
+    Malformed(String),
+    Engine(String),
+}
+
+impl std::fmt::Display for EvidenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LimitExceeded { what } => write!(f, "limit exceeded: {what}"),
+            Self::Malformed(m) => write!(f, "malformed .msg input: {m}"),
+            Self::Engine(m) => write!(f, "cfb engine error: {m}"),
+        }
+    }
+}
+impl std::error::Error for EvidenceError {}
+
+fn io_err(e: std::io::Error) -> EvidenceError {
+    EvidenceError::Engine(e.to_string())
+}
+
+pub fn file_sha256(input: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(input);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Stream-backed types handled here. PtypObject is rejected because its
+/// storage semantics are not established by this inventory.
+/// No bit masking: reserved/high bits make a type unproven, not
+/// stream-backed. Multi-valued types are rejected before this check.
+fn is_stream_backed(property_type: u16) -> bool {
+    matches!(property_type, 0x001F | 0x001E | 0x0102 | 0x0048)
+}
+
+/// Header size by owner (MS-OXMSG 2.4.1): 32 top-level, 8 for a
+/// recipient/attachment storage that is a direct child of the root with
+/// the exact form `/__recip_version1.0_#<8 hex>` or
+/// `/__attach_version1.0_#<8 hex>`. Anything else (nested, embedded
+/// message, malformed suffix) is rejected, not guessed.
+fn header_len(owner: &str) -> Result<usize, EvidenceError> {
+    if owner == "/" {
+        return Ok(32);
+    }
+    let is_root_child = |prefix: &str| -> bool {
+        let Some(rest) = owner.strip_prefix(prefix) else {
+            return false;
+        };
+        rest.len() == 9 && rest.starts_with('#') && rest[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    if is_root_child("/__recip_version1.0_") || is_root_child("/__attach_version1.0_") {
+        Ok(8)
+    } else {
+        Err(EvidenceError::Malformed(format!(
+            "unsupported property-stream owner {owner:?}: only top-level and direct-root recipient/attachment storages are inventoried"
+        )))
+    }
+}
+
+fn read_stream<F: Read + Seek>(
+    comp: &mut CompoundFile<F>,
+    path: &str,
+    limits: &Limits,
+) -> Result<Vec<u8>, EvidenceError> {
+    let entry = comp.entry(path).map_err(io_err)?;
+    if entry.len() > limits.max_stream_bytes as u64 {
+        return Err(EvidenceError::LimitExceeded {
+            what: format!(
+                "stream {path} length {} exceeds max_stream_bytes",
+                entry.len()
+            ),
+        });
+    }
+    let stream = comp.open_stream(path).map_err(io_err)?;
+    let mut buf = Vec::with_capacity(entry.len().min(limits.max_stream_bytes as u64) as usize);
+    let cap =
+        limits
+            .max_stream_bytes
+            .checked_add(1)
+            .ok_or_else(|| EvidenceError::LimitExceeded {
+                what: "max_stream_bytes overflow".to_owned(),
+            })?;
+    stream
+        .take(cap as u64)
+        .read_to_end(&mut buf)
+        .map_err(io_err)?;
+    if buf.len() as u64 != entry.len() {
+        return Err(EvidenceError::Malformed(format!(
+            "stream {path}: read {} bytes but entry length is {}",
+            buf.len(),
+            entry.len()
+        )));
+    }
+    Ok(buf)
+}
+
+fn parse_property_stream(
+    owner: &str,
+    path: &str,
+    bytes: &[u8],
+    limits: &Limits,
+    occurrences: &mut Vec<Occurrence>,
+) -> Result<(), EvidenceError> {
+    let header = header_len(owner)?;
+    if bytes.len() < header || !(bytes.len() - header).is_multiple_of(16) {
+        return Err(EvidenceError::Malformed(format!(
+            "property stream {path}: length {} not header({header}) + 16*n",
+            bytes.len()
+        )));
+    }
+    let mut seen: HashSet<u16> = HashSet::new();
+    for (i, chunk) in bytes[header..].as_chunks::<16>().0.iter().enumerate() {
+        if occurrences.len() >= limits.max_occurrences {
+            return Err(EvidenceError::LimitExceeded {
+                what: "occurrence count".to_owned(),
+            });
+        }
+        let property_type = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let property_id = u16::from_le_bytes([chunk[2], chunk[3]]);
+        let flags = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let entry_offset = (header + i * 16) as u64;
+        if !seen.insert(property_id) {
+            return Err(EvidenceError::Malformed(format!(
+                "duplicate property ID {property_id:04X} in {owner}: duplicate meaning not proven"
+            )));
+        }
+        let tag = format!("{property_id:04X}{property_type:04X}");
+        if property_type & 0x1000 != 0 {
+            return Err(EvidenceError::Malformed(format!(
+                "multi-valued property {:04X}/{:04X} in {owner}: N+1 stream structure not inventoried",
+                property_id, property_type
+            )));
+        }
+        if is_stream_backed(property_type) {
+            let declared = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            // Multi-valued variable-length: first stream is the length
+            // stream. Record only that first stream; element splitting is
+            // out of scope and must not be inferred.
+            let value_path = format!("{}/__substg1.0_{tag}", owner.trim_end_matches('/'));
+            occurrences.push(Occurrence {
+                owner: owner.to_owned(),
+                property_id,
+                property_type,
+                flags,
+                entry_offset,
+                locator: Locator {
+                    stream_path: value_path,
+                    offset: 0,
+                    len: 0, // filled by caller after stream read
+                },
+                declared_size: Some(declared),
+                fixed_raw: None,
+                stream_len: None,
+            });
+        } else {
+            // Fixed-length types with a value fitting the 8-byte field.
+            // 0x0000/0x0001 and every unlisted type are rejected, not guessed.
+            // Only MS-OXCDATA 2.11.1 types proven to fit the 8-byte
+            // inline field: 0002,0003,0004,0005,0006,0007,000A,000B,
+            // 0014,0040. 000D (PtypObject), 0009 and
+            // 0010..=001D are not proven inline types and are rejected.
+            if !matches!(
+                property_type,
+                0x0002
+                    | 0x0003
+                    | 0x0004
+                    | 0x0005
+                    | 0x0006
+                    | 0x0007
+                    | 0x000A
+                    | 0x000B
+                    | 0x0014
+                    | 0x0040
+            ) {
+                return Err(EvidenceError::Malformed(format!(
+                    "unsupported fixed-length property type {:04X} for {:04X} in {owner}",
+                    property_type, property_id
+                )));
+            }
+            let mut fixed_raw = [0u8; 8];
+            fixed_raw.copy_from_slice(&chunk[8..16]);
+            occurrences.push(Occurrence {
+                owner: owner.to_owned(),
+                property_id,
+                property_type,
+                flags,
+                entry_offset,
+                locator: Locator {
+                    stream_path: path.to_owned(),
+                    offset: entry_offset + 8,
+                    len: 8,
+                },
+                declared_size: None,
+                fixed_raw: Some(fixed_raw),
+                stream_len: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Build a raw inventory. Preserves `walk` preorder and property-stream
+/// order; duplicate property IDs within one owner are rejected.
+pub fn inventory(input: &[u8], limits: &Limits) -> Result<Inventory, EvidenceError> {
+    validate_limits(limits)?;
+    if input.is_empty() {
+        return Err(EvidenceError::Malformed("empty input".to_owned()));
+    }
+    if input.len() > limits.max_input_bytes {
+        return Err(EvidenceError::LimitExceeded {
+            what: format!("input of {} bytes exceeds max_input_bytes", input.len()),
+        });
+    }
+    let mut comp = CompoundFile::open_strict(Cursor::new(input.to_vec())).map_err(io_err)?;
+    let mut entries = Vec::new();
+    let mut prop_streams = Vec::new();
+    for entry in comp.walk() {
+        if entries.len() >= limits.max_entries {
+            return Err(EvidenceError::LimitExceeded {
+                what: "entry count".to_owned(),
+            });
+        }
+        let Some(path) = entry.path().to_str() else {
+            return Err(EvidenceError::Malformed(
+                "non-UTF-8 CFB entry path".to_owned(),
+            ));
+        };
+        // `cfb` reports platform separators (backslash on Windows); all
+        // inventory logic and output use canonical slash-separated paths.
+        // Replacing only the platform separator leaves other characters,
+        // including backslashes in names on Unix, untouched.
+        let path = path.replace(std::path::MAIN_SEPARATOR, "/");
+        if entry.is_stream() && entry.name() == PROP_STREAM {
+            prop_streams.push(path.clone());
+        }
+        entries.push(EntryInfo {
+            path,
+            kind: if entry.is_stream() {
+                EntryKind::Stream
+            } else {
+                EntryKind::Storage
+            },
+            len: if entry.is_stream() { entry.len() } else { 0 },
+        });
+    }
+    if prop_streams.len() > limits.max_property_streams {
+        return Err(EvidenceError::LimitExceeded {
+            what: "property stream count".to_owned(),
+        });
+    }
+    if !prop_streams
+        .iter()
+        .any(|path| path == "/__properties_version1.0")
+    {
+        return Err(EvidenceError::Malformed(
+            "missing root property stream".to_owned(),
+        ));
+    }
+    let mut occurrences = Vec::new();
+    for path in &prop_streams {
+        let owner = match path.rfind('/') {
+            Some(0) => "/".to_owned(),
+            Some(i) => path[..i].to_owned(),
+            None => "/".to_owned(),
+        };
+        let bytes = read_stream(&mut comp, path, limits)?;
+        parse_property_stream(&owner, path, &bytes, limits, &mut occurrences)?;
+    }
+    // Fill stream-backed locators via a path index (no occurrences*entries
+    // scan). Probe each referenced stream for readability, discarding
+    // contents, under per-stream and cumulative limits. declared_size and
+    // stream_len are exposed as raw facts; no relation is asserted.
+    let mut by_path = HashMap::new();
+    for entry in &entries {
+        if by_path.insert(entry.path.as_str(), entry).is_some() {
+            return Err(EvidenceError::Malformed(format!(
+                "duplicate CFB path {}",
+                entry.path
+            )));
+        }
+    }
+    let mut referenced_total: u64 = 0;
+    for occ in &mut occurrences {
+        if occ.declared_size.is_some() {
+            let Some(info) = by_path.get(occ.locator.stream_path.as_str()) else {
+                return Err(EvidenceError::Malformed(format!(
+                    "property {:04X}/{:04X} in {}: value stream {} not present",
+                    occ.property_id, occ.property_type, occ.owner, occ.locator.stream_path
+                )));
+            };
+            if info.kind != EntryKind::Stream {
+                return Err(EvidenceError::Malformed(format!(
+                    "value path {} is not a stream",
+                    occ.locator.stream_path
+                )));
+            }
+            if info.len > limits.max_stream_bytes as u64 {
+                return Err(EvidenceError::LimitExceeded {
+                    what: format!(
+                        "referenced stream {} length {} exceeds max_stream_bytes",
+                        occ.locator.stream_path, info.len
+                    ),
+                });
+            }
+            referenced_total = referenced_total.checked_add(info.len).ok_or_else(|| {
+                EvidenceError::LimitExceeded {
+                    what: "referenced bytes overflow".to_owned(),
+                }
+            })?;
+            if referenced_total > limits.max_referenced_bytes as u64 {
+                return Err(EvidenceError::LimitExceeded {
+                    what: "cumulative referenced value-stream bytes exceed max_referenced_bytes"
+                        .to_owned(),
+                });
+            }
+            // Readability probe: consume and discard; retain nothing.
+            let stream = comp
+                .open_stream(occ.locator.stream_path.as_str())
+                .map_err(io_err)?;
+            let mut stream = stream.take(info.len + 1);
+            let mut seen_bytes: u64 = 0;
+            let mut discard = [0u8; 8192];
+            loop {
+                let n = stream.read(&mut discard).map_err(io_err)?;
+                if n == 0 {
+                    break;
+                }
+                seen_bytes = seen_bytes.checked_add(n as u64).ok_or_else(|| {
+                    EvidenceError::Malformed("referenced stream read overflow".to_owned())
+                })?;
+            }
+            if seen_bytes != info.len {
+                return Err(EvidenceError::Malformed(format!(
+                    "referenced stream {} readable length {seen_bytes} != entry length {}",
+                    occ.locator.stream_path, info.len
+                )));
+            }
+            occ.locator.len = info.len;
+            occ.stream_len = Some(info.len);
+        }
+    }
+    Ok(Inventory {
+        file_sha256: file_sha256(input),
+        input_len: input.len(),
+        entries,
+        occurrences,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub hash_matches: bool,
+    pub occurrences_checked: usize,
+    pub failures: Vec<String>,
+}
+
+/// Checked stream-slice resolver. Binds the read to the caller-supplied
+/// SHA-256 of the complete original bytes, uses checked offset arithmetic,
+/// and caps the slice by `limits`. Returns only bytes inside one stream.
+pub fn checked_stream_slice(
+    input: &[u8],
+    expected_sha256: &str,
+    limits: &Limits,
+    stream_path: &str,
+    offset: u64,
+    len: u64,
+) -> Result<Vec<u8>, EvidenceError> {
+    validate_limits(limits)?;
+    if input.is_empty() || input.len() > limits.max_input_bytes {
+        return Err(EvidenceError::LimitExceeded {
+            what: "input size".to_owned(),
+        });
+    }
+    if file_sha256(input) != expected_sha256 {
+        return Err(EvidenceError::Malformed(
+            "input SHA-256 does not match expected".to_owned(),
+        ));
+    }
+    if len > limits.max_stream_bytes as u64 {
+        return Err(EvidenceError::LimitExceeded {
+            what: format!("slice len {len} exceeds max_stream_bytes"),
+        });
+    }
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| EvidenceError::Malformed("offset + len overflow".to_owned()))?;
+    let mut comp = CompoundFile::open_strict(Cursor::new(input.to_vec())).map_err(io_err)?;
+    let entry = comp.entry(stream_path).map_err(io_err)?;
+    if !entry.is_stream() || end > entry.len() {
+        return Err(EvidenceError::Malformed(format!(
+            "slice offset {offset} len {len} outside stream {stream_path}"
+        )));
+    }
+    let mut stream = comp.open_stream(stream_path).map_err(io_err)?;
+    stream.seek(SeekFrom::Start(offset)).map_err(io_err)?;
+    let mut buf = vec![0u8; len as usize];
+    stream.read_exact(&mut buf).map_err(io_err)?;
+    Ok(buf)
+}
+
+/// Regeneration check (not independent source-span verification): regenerate
+/// under `limits` and compare field-for-field with `inv` (hash, entries and
+/// every occurrence, including metadata, offsets and stream lengths).
+/// Caller-forged metadata cannot pass: only a regeneration-equal
+/// inventory verifies.
+pub fn verify(input: &[u8], inv: &Inventory, limits: &Limits) -> VerifyReport {
+    let mut failures = Vec::new();
+    if validate_limits(limits).is_err() {
+        failures.push("caller limits outside absolute caps".to_owned());
+        return VerifyReport {
+            hash_matches: false,
+            occurrences_checked: 0,
+            failures,
+        };
+    }
+    if input.is_empty() || input.len() > limits.max_input_bytes {
+        return VerifyReport {
+            hash_matches: false,
+            occurrences_checked: 0,
+            failures: vec!["input size outside limits (checked before hashing)".to_owned()],
+        };
+    }
+    let hash_matches = file_sha256(input) == inv.file_sha256 && input.len() == inv.input_len;
+    if !hash_matches {
+        failures.push("file SHA-256 or length does not match inventory".to_owned());
+    }
+    match inventory(input, limits) {
+        Ok(fresh) => {
+            if fresh != *inv {
+                failures.push("regenerated inventory differs from supplied inventory".to_owned());
+            }
+            VerifyReport {
+                hash_matches,
+                occurrences_checked: fresh.occurrences.len(),
+                failures,
+            }
+        }
+        Err(e) => {
+            failures.push(format!("regeneration failed: {e}"));
+            VerifyReport {
+                hash_matches,
+                occurrences_checked: 0,
+                failures,
+            }
+        }
+    }
+}
+
+/// Resolve one occurrence only if `inv` regenerates exactly from `input`.
+/// Forged or stale inventories are refused before any stream is read.
+/// Fixed occurrences return their raw inline bytes; stream-backed
+/// occurrences return the full stream via the hash-bound slice resolver.
+pub fn resolve_occurrence(
+    input: &[u8],
+    inv: &Inventory,
+    occurrence_index: usize,
+    limits: &Limits,
+) -> Result<Vec<u8>, EvidenceError> {
+    validate_limits(limits)?;
+    if input.is_empty() || input.len() > limits.max_input_bytes {
+        return Err(EvidenceError::LimitExceeded {
+            what: "input size".to_owned(),
+        });
+    }
+    let fresh = inventory(input, limits)?;
+    if fresh != *inv {
+        return Err(EvidenceError::Malformed(
+            "supplied inventory does not regenerate from input".to_owned(),
+        ));
+    }
+    let occ = fresh.occurrences.get(occurrence_index).ok_or_else(|| {
+        EvidenceError::Malformed(format!("occurrence index {occurrence_index} out of range"))
+    })?;
+    if let Some(raw) = occ.fixed_raw {
+        return Ok(raw.to_vec());
+    }
+    checked_stream_slice(
+        input,
+        &fresh.file_sha256,
+        limits,
+        &occ.locator.stream_path,
+        occ.locator.offset,
+        occ.locator.len,
+    )
+}

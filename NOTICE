@@ -22,6 +22,9 @@ Direct dependencies of `doc-convert`:
 | `pdf_oxide` | 0.3.78 | MIT OR Apache-2.0 | https://github.com/yfedoseev/pdf_oxide |
 | `image` | 0.25.10 | MIT OR Apache-2.0 | https://github.com/image-rs/image |
 
+Dependencies added by the experimental `msg-evidence` crate are recorded in
+[`crates/msg-evidence/ATTRIBUTION.md`](crates/msg-evidence/ATTRIBUTION.md).
+
 Additional direct dependencies of `xlsx-cells`:
 
 | Crate | Version | Licence | Source |
