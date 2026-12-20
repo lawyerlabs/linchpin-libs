@@ -227,6 +227,45 @@ mod ocr {
         }
     }
 
+    /// Assert every region bbox lies inside the media box (small tolerance).
+    fn assert_regions_in_page(out: &doc_convert::Conversion, page_w: f32, page_h: f32) {
+        let tol = 2.0;
+        for region in &out.pages[0].regions {
+            let Some(b) = region.bbox.as_ref() else {
+                continue;
+            };
+            assert!(
+                b.x >= -tol
+                    && b.y >= -tol
+                    && b.x + b.width <= page_w + tol
+                    && b.y + b.height <= page_h + tol,
+                "region {:?} bbox {b:?} outside {}x{}",
+                region.text,
+                page_w,
+                page_h
+            );
+        }
+    }
+
+    /// The bbox of the first region whose text contains `needle`.
+    fn bbox_of<'a>(out: &'a doc_convert::Conversion, needle: &str) -> &'a doc_convert::Bbox {
+        out.pages[0]
+            .regions
+            .iter()
+            .find(|r| r.text.contains(needle))
+            .and_then(|r| r.bbox.as_ref())
+            .unwrap_or_else(|| {
+                panic!(
+                    "no region containing {needle:?} in {:?}",
+                    out.pages[0]
+                        .regions
+                        .iter()
+                        .map(|r| &r.text)
+                        .collect::<Vec<_>>()
+                )
+            })
+    }
+
     #[test]
     fn scanned_pdf_is_ocrd() {
         let Some(cfg) = models() else { return };
@@ -244,6 +283,18 @@ mod ocr {
                 .unwrap_or_else(|| panic!("missing {needle:?} in:\n{}", out.markdown))
         };
         assert!(pos("SAMPLE") < pos("Consideration"));
+
+        // Boxes must sit inside the media box, and the heading above the
+        // signature line (PDF user space, origin bottom-left, y upward).
+        assert_regions_in_page(&out, 595.2, 841.92);
+        let top = bbox_of(&out, "SAMPLE");
+        let bottom = bbox_of(&out, "Signed");
+        assert!(
+            top.y > bottom.y,
+            "heading y {} must exceed signature y {}",
+            top.y,
+            bottom.y
+        );
     }
 
     #[test]
@@ -262,6 +313,16 @@ mod ocr {
                 out.markdown
             );
         }
+
+        assert_regions_in_page(&out, 1240.0, 1754.0);
+        let top = bbox_of(&out, "SAMPLE");
+        let bottom = bbox_of(&out, "Signed");
+        assert!(
+            top.y > bottom.y,
+            "heading y {} must exceed signature y {}",
+            top.y,
+            bottom.y
+        );
     }
 
     #[test]

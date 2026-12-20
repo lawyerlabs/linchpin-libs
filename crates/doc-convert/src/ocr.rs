@@ -205,25 +205,27 @@ fn ocr_page(
 
         let wpx = width.max(1) as f32;
         let hpx = height.max(1) as f32;
-        // A missing bbox means pdf_oxide could not place the image; treat
-        // the matrix as identity so the region is still reported.
+        // A missing bbox means pdf_oxide could not place the image. The
+        // identity matrix would map the image's unit square to a 1x1 pt
+        // square, so fall back to the matrix that fills the media box.
         let matrix = if image.bbox().is_some() {
             image.matrix()
         } else {
-            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+            [
+                page_box.width,
+                0.0,
+                0.0,
+                page_box.height,
+                page_box.x,
+                page_box.y,
+            ]
         };
 
         for span in &output.spans {
             confidences.push(span.confidence);
             regions.push(Region {
                 text: span.text.clone(),
-                bbox: Some(page_bbox(
-                    &span.bounding_rect(),
-                    wpx,
-                    hpx,
-                    matrix,
-                    &page_box,
-                )),
+                bbox: Some(page_bbox(&span.bounding_rect(), wpx, hpx, matrix)),
                 provenance: Provenance::Ocr,
                 confidence: Some(span.confidence),
             });
@@ -299,17 +301,45 @@ fn convert_image(input: &[u8], kind: Kind, ocr: &OcrConfig) -> Result<Conversion
     })
 }
 
-/// Map an OCR span's image-pixel rectangle into page coordinates via the
-/// image's placement matrix, scaled by the page box. Best-effort: exact
-/// when the image fills the page, approximate otherwise.
-fn page_bbox(rect: &Rect, wpx: f32, hpx: f32, m: [f32; 6], page: &Bbox) -> Bbox {
-    let sx = page.width / wpx;
-    let sy = page.height / hpx;
+/// Map an OCR span's image-pixel rectangle into page user space.
+///
+/// The image matrix maps the unit square (0..1, 0..1) to page user space,
+/// not pixels, so the pixel rectangle is normalised first (`u = x / wpx`)
+/// with its row flipped (`v = 1 - y / hpx`) because image rows run
+/// top-down while the unit square runs bottom-up. Applying the matrix
+/// then yields user space directly; the page origin is already in `m[4]`,
+/// so it is not added again. The box is the axis-aligned hull of the four
+/// transformed corners, which also handles rotation and flips. Output
+/// matches native-text regions: PDF user space, origin bottom-left, `y`
+/// at the box's bottom edge.
+fn page_bbox(rect: &Rect, wpx: f32, hpx: f32, m: [f32; 6]) -> Bbox {
+    let wpx = wpx.max(1.0);
+    let hpx = hpx.max(1.0);
+    let corners = [
+        (rect.x, rect.y),
+        (rect.x + rect.width, rect.y),
+        (rect.x, rect.y + rect.height),
+        (rect.x + rect.width, rect.y + rect.height),
+    ];
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for (px, py) in corners {
+        let u = px / wpx;
+        let v = 1.0 - py / hpx;
+        let x = m[0] * u + m[2] * v + m[4];
+        let y = m[1] * u + m[3] * v + m[5];
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
     Bbox {
-        x: page.x + (m[0] * rect.x + m[2] * rect.y + m[4]) * sx,
-        y: page.y + (m[1] * rect.x + m[3] * rect.y + m[5]) * sy,
-        width: rect.width * sx,
-        height: rect.height * sy,
+        x: min_x,
+        y: min_y,
+        width: max_x - min_x,
+        height: max_y - min_y,
     }
 }
 
@@ -342,6 +372,48 @@ mod tests {
     #[test]
     fn threshold_is_a_named_positive_constant() {
         const { assert!(MIN_OCR_PIXEL_AREA >= 10_000) };
+    }
+
+    #[test]
+    fn full_page_image_maps_its_top_left_pixel_to_the_page_top_left() {
+        // A 1240x1754 px image filling a 612x792 pt page.
+        let m = [612.0, 0.0, 0.0, 792.0, 0.0, 0.0];
+        let bbox = page_bbox(&Rect::new(0.0, 0.0, 60.0, 60.0), 1240.0, 1754.0, m);
+        assert!(bbox.x >= 0.0 && bbox.y >= 0.0, "{bbox:?}");
+        assert!(
+            bbox.x + bbox.width <= 612.0 && bbox.y + bbox.height <= 792.0,
+            "{bbox:?}"
+        );
+        assert!(bbox.y > 700.0, "top-left pixel must map high, got {bbox:?}");
+        assert!(bbox.x < 60.0, "left pixel must map left, got {bbox:?}");
+    }
+
+    #[test]
+    fn offset_image_stays_inside_its_placement() {
+        let m = [306.0, 0.0, 0.0, 396.0, 100.0, 200.0];
+        let bbox = page_bbox(&Rect::new(0.0, 0.0, 1240.0, 1754.0), 1240.0, 1754.0, m);
+        assert!((bbox.x - 100.0).abs() < 0.5, "{bbox:?}");
+        assert!((bbox.y - 200.0).abs() < 0.5, "{bbox:?}");
+        assert!((bbox.width - 306.0).abs() < 0.5, "{bbox:?}");
+        assert!((bbox.height - 396.0).abs() < 0.5, "{bbox:?}");
+    }
+
+    #[test]
+    fn tiled_top_half_has_a_larger_y_than_the_bottom_half() {
+        // The tiled.pdf layout: top half placed at y=877, bottom at y=0.
+        let top = page_bbox(
+            &Rect::new(0.0, 0.0, 100.0, 100.0),
+            1240.0,
+            877.0,
+            [1240.0, 0.0, 0.0, 877.0, 0.0, 877.0],
+        );
+        let bottom = page_bbox(
+            &Rect::new(0.0, 0.0, 100.0, 100.0),
+            1240.0,
+            877.0,
+            [1240.0, 0.0, 0.0, 877.0, 0.0, 0.0],
+        );
+        assert!(top.y > bottom.y, "top {top:?}, bottom {bottom:?}");
     }
 
     #[test]
