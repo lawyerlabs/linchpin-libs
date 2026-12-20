@@ -48,6 +48,17 @@ claim beyond what the checks below actually do.
   resolver for one stream slice. `resolve_occurrence` regenerates the
   inventory first and refuses forged or stale inventories before resolving
   an occurrence.
+- `message_text` is the only field-semantic adapter: root-owner
+  PidTagSubject `0x0037` and PidTagBody `0x1000` only, each strictly
+  decoded via `decode_ptyp_string` and returned with its exact
+  occurrence index. The entire inventory is verified first (including
+  when neither field exists); absent => `None`, present-but-not-strictly-
+  decodable (including String8 `0x001E`) => error. Recipient/attachment
+  occurrences with the same IDs are ignored. No completeness or
+  definitiveness is claimed for the plain-text body (HTML/other
+  representations are not inspected), and no other email semantics are
+  inferred. Inventory is regenerated once initially and again per decoded
+  field; throughput on the qualification target has not been measured.
 - No full `.msg` parity and no hostile-CFB qualification is claimed.
 
 ## Limitations (not established)
@@ -67,6 +78,9 @@ claim beyond what the checks below actually do.
 - MS-OXMSG 2.1.3 (variable-length/stream-backed list), 2.4.1
   (property-stream headers), 2.4.2.1 (flags) and 2.4.2.2 (Size semantics).
 - MS-OXCDATA 2.11.1 (property-type widths/values).
+- [PidTagSubject](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/f60d4b96-2afa-44be-9b05-77f1f06dab0b)
+  `0x0037` and [PidTagBody](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/47171b46-6ec2-4b39-94dc-58098dc71374)
+  `0x1000` are PtypString; PidTagBody is the unformatted body.
 - [MS-OXCDATA 2.11.1](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxcdata/0c77892e-288e-435a-9c49-be1c20c7afdb)
   specifies UTF-16LE and a terminating NUL for `PtypString`;
   [MS-OXMSG 2.4.2.2](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxmsg/bac41dfb-c824-4e3c-9b5e-b61106f6739f)
