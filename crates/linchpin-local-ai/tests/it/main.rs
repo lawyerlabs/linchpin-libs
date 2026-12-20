@@ -13,11 +13,25 @@ fn serve_once(response: Vec<u8>, hits: Arc<AtomicUsize>) -> u16 {
     thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
             hits.fetch_add(1, Ordering::SeqCst);
-            // Consume the request headers before responding: closing
-            // the socket with unread request data resets the connection.
+            // Consume the whole request (headers + Content-Length body)
+            // before responding: closing the socket with unread request
+            // data resets the connection and discards the response.
             let mut buf = Vec::new();
             let mut chunk = [0u8; 8192];
-            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            loop {
+                let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4);
+                let want = header_end.and_then(|end| {
+                    let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                    head.lines()
+                        .find_map(|l| {
+                            l.strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .map(|len| end + len)
+                });
+                if want.is_some_and(|w| buf.len() >= w) {
+                    break;
+                }
                 match stream.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => buf.extend_from_slice(&chunk[..n]),
