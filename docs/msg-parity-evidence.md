@@ -74,6 +74,14 @@ claim beyond what the checks below actually do.
   verification. Child properties are ignored; present fields with the wrong
   type return an error. It does not interpret property flags or sentinel values,
   convert to a calendar date, or choose a timeline event.
+- `filetime_to_utc` converts caller-supplied raw FILETIME ticks to
+  `chrono::DateTime<Utc>` without verifying their source. `message_times_utc`
+  first verifies the inventory and converts the two source-bound properties
+  independently. Both retain 100ns precision and the occurrence index,
+  including on conversion errors. Absent properties stay absent; `0` and
+  `u64::MAX` are conservatively unavailable. Raw extraction failures remain
+  `EvidenceError`. A valid UTC conversion does not establish plausibility,
+  authenticity, or suitability for a timeline.
 - `message_text` is the root-owner text adapter:
   PidTagSubject `0x0037` and PidTagBody `0x1000` only, each strictly
   decoded via `decode_ptyp_string` and returned with its exact
@@ -119,8 +127,9 @@ claim beyond what the checks below actually do.
   caps, `open_strict`, and per-stream read caps are enforced here.
 - Property streams have per-stream and count limits, but no cumulative
   byte limit. Overlapping chains in malformed CFB inputs are unqualified.
-- No date/timezone decoding, named-property mapping, multi-valued
-  splitting, non-by-value attachment-method semantics (methods other than 1
+- No original local timezone reconstruction from FILETIME.
+- No named-property mapping, multi-valued splitting, non-by-value
+  attachment-method semantics (methods other than 1
   are raw only and never resolved), verification of unreferenced
   streams, or `.eml` parity. Tests use synthetic fixtures
   only.

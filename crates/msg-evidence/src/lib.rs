@@ -6,8 +6,9 @@
 //! regenerates and compares the inventory, including its readability probes.
 //! `checked_stream_slice` separately reads a hash-bound stream slice. The crate
 //! reports raw facts only (paths, offsets, bytes, counts), except for the
-//! single strict `decode_ptyp_string` subset below. It decodes no dates, no
-//! timezones and makes no `.eml` parity claim.
+//! single strict `decode_ptyp_string` subset below. The optional FILETIME
+//! adapter converts raw ticks to UTC without choosing a timeline event.
+//! It makes no `.eml` parity claim.
 //!
 //! `message_text`, `recipient_properties`, `sender_properties`,
 //! `message_times`, `attachment_properties`,
@@ -32,6 +33,7 @@
 #![forbid(unsafe_code)]
 
 use cfb::CompoundFile;
+use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Seek, SeekFrom};
@@ -1105,6 +1107,98 @@ pub fn message_times(
         });
     }
     Ok(out)
+}
+
+/// Why a raw FILETIME tick count has no UTC date/time here. Boundary values
+/// are conservatively unavailable; no authenticity is implied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileTimeError {
+    /// `0`: the FILETIME epoch itself; treated as unavailable, not a date.
+    Zero { occurrence_index: usize },
+    /// `u64::MAX`: treated as unavailable, not a date.
+    Max { occurrence_index: usize },
+    /// Tick count outside chrono's representable `DateTime<Utc>` range.
+    OutOfRange { occurrence_index: usize },
+}
+
+impl std::fmt::Display for FileTimeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Zero { .. } => write!(f, "FILETIME tick count 0 is unavailable"),
+            Self::Max { .. } => write!(f, "FILETIME tick count u64::MAX is unavailable"),
+            Self::OutOfRange { .. } => write!(f, "FILETIME tick count outside chrono range"),
+        }
+    }
+}
+impl std::error::Error for FileTimeError {}
+
+/// A converted FILETIME, retaining the exact source occurrence index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UtcFileTime {
+    pub utc: DateTime<Utc>,
+    pub occurrence_index: usize,
+}
+
+/// Submission and delivery UTC times, kept distinct. `None` iff the raw
+/// source occurrence was absent; a present occurrence carries its own
+/// conversion result, so one unavailable value does not hide the other.
+/// No timeline event is selected.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MessageTimesUtc {
+    pub submission: Option<Result<UtcFileTime, FileTimeError>>,
+    pub delivery: Option<Result<UtcFileTime, FileTimeError>>,
+}
+
+/// Convert raw FILETIME ticks to UTC. An occurrence index is evidence only
+/// when the input was obtained from a verified inventory. FILETIME counts 100ns
+/// intervals since 1601-01-01T00:00:00Z; the Unix epoch is 11,644,473,600s
+/// later. All arithmetic is checked; calendar conversion is delegated to
+/// chrono (`from_timestamp`), preserving exact 100ns precision as
+/// nanoseconds. No timezone guessing: the result is always `Utc`.
+pub fn filetime_to_utc(raw: &RawFileTime) -> Result<UtcFileTime, FileTimeError> {
+    if raw.ticks == 0 {
+        return Err(FileTimeError::Zero {
+            occurrence_index: raw.occurrence_index,
+        });
+    }
+    if raw.ticks == u64::MAX {
+        return Err(FileTimeError::Max {
+            occurrence_index: raw.occurrence_index,
+        });
+    }
+    let secs_since_1601 = raw.ticks / 10_000_000;
+    let nanos = (raw.ticks % 10_000_000 * 100) as u32;
+    let secs = i64::try_from(secs_since_1601)
+        .map_err(|_| FileTimeError::OutOfRange {
+            occurrence_index: raw.occurrence_index,
+        })?
+        .checked_sub(11_644_473_600)
+        .ok_or(FileTimeError::OutOfRange {
+            occurrence_index: raw.occurrence_index,
+        })?;
+    let utc = DateTime::from_timestamp(secs, nanos).ok_or(FileTimeError::OutOfRange {
+        occurrence_index: raw.occurrence_index,
+    })?;
+    Ok(UtcFileTime {
+        utc,
+        occurrence_index: raw.occurrence_index,
+    })
+}
+
+/// Convert [`message_times`] output to UTC, preserving distinct sources,
+/// occurrence indices and absence. Only raw extraction/verification
+/// failures are [`EvidenceError`]; each present field independently
+/// carries `Ok`/`Err(FileTimeError)`, never a guessed date.
+pub fn message_times_utc(
+    input: &[u8],
+    inv: &Inventory,
+    limits: &Limits,
+) -> Result<MessageTimesUtc, EvidenceError> {
+    let raw = message_times(input, inv, limits)?;
+    Ok(MessageTimesUtc {
+        submission: raw.submission.as_ref().map(filetime_to_utc),
+        delivery: raw.delivery.as_ref().map(filetime_to_utc),
+    })
 }
 
 /// PidTagAttachDataBinary (MS-OXPROPS): attachment data, type PtypBinary.
