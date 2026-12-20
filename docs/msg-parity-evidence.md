@@ -85,6 +85,20 @@ claim beyond what the checks below actually do.
   representations are not inspected), and no other email semantics are
   inferred. Inventory is regenerated once initially and again per decoded
   field; throughput on the qualification target has not been measured.
+- `attachment_properties` returns raw, source-bound metadata per direct-root
+  attachment storage (one entry per storage, including zero-occurrence):
+  raw `PidTagAttachMethod` `0x3705` (`PtypInteger32`; unknown values retained,
+  no interpretation), strict `PtypString` `PidTagAttachFilename` `0x3704`,
+  `PidTagAttachLongFilename` `0x3707`, `PidTagAttachMimeTag` `0x370E`, and the
+  `PidTagAttachDataBinary` `0x3701` occurrence index only after validating
+  `PtypBinary` type, `declared_size == stream_len` (MS-OXMSG 2.4.2.2), and a
+  full-stream locator. No filename precedence, path access, or conversion is
+  applied. `resolve_by_value_attachment` revalidates the inventory and returns
+  bytes only for method exactly 1 with validated data; all other methods,
+  missing data/method, and forged/stale inventories are errors. Attachment
+  storages with malformed names or missing property streams are inventory
+  errors. Each resolver call revalidates the file; multi-attachment throughput
+  and header counts are unqualified. No MSG parity or conversion claim is made.
 - No full `.msg` parity and no hostile-CFB qualification is claimed.
 
 ## Limitations (not established)
@@ -95,12 +109,14 @@ claim beyond what the checks below actually do.
 - Property streams have per-stream and count limits, but no cumulative
   byte limit. Overlapping chains in malformed CFB inputs are unqualified.
 - No date/timezone decoding, named-property mapping, multi-valued
-  splitting, attachment-method semantics, verification of unreferenced
+  splitting, non-by-value attachment-method semantics (methods other than 1
+  are raw only and never resolved), verification of unreferenced
   streams, or `.eml` parity. Tests use synthetic fixtures
   only.
 
 ## Sources verified 2026-12-20 (public Microsoft specs)
 
+- Attachment [data](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/813bca2d-5231-42a3-a2aa-45e2d041c9a5), [filename](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/d7f9161b-08ff-4844-9275-3b5be9c9bd0b), [long filename](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/676f8fb9-de2b-47ea-82cd-10d663e8ea3d), [MIME tag](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/510d52c8-35f9-4968-94ec-0b94b5ad4429), and [method](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxcmsg/252923d6-dd41-468b-9c57-d3f68051a516).
 - [Client submission time](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/ca98145f-7f87-42b4-b0ef-124c6c6f8d83)
   `0x0039` and [message delivery time](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxprops/76c027d8-c871-4e40-9a14-28f6596a7732)
   `0x0E06` are `PtypTime` (`0x0040`).

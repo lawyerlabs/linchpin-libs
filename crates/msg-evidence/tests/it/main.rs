@@ -1411,3 +1411,305 @@ fn sender_forged_stale_and_locator_tampering_no_partial_success() {
     );
     assert!(senders(&bytes).is_err());
 }
+
+// --- attachment_properties / resolve_by_value_attachment ---
+use msg_evidence::{AttachmentProperties, attachment_properties, resolve_by_value_attachment};
+fn att_int(pid: u16, v: u32) -> Vec<u8> {
+    let mut f = [0u8; 8];
+    f[..4].copy_from_slice(&v.to_le_bytes());
+    fixed_entry((pid as u32) << 16 | 0x0003, f)
+}
+fn att_str(pid: u16, text: &str) -> (Vec<u8>, Vec<u8>) {
+    let s = utf16_stream(text);
+    (
+        var_entry((pid as u32) << 16 | 0x001F, s.len() as u32 + 2),
+        s,
+    )
+}
+fn att_bin(pid: u16, data: &[u8], declared: Option<u32>) -> (Vec<u8>, Vec<u8>) {
+    (
+        var_entry(
+            (pid as u32) << 16 | 0x0102,
+            declared.unwrap_or(data.len() as u32),
+        ),
+        data.to_vec(),
+    )
+}
+// One storage: entries are (entry_bytes, optional stream bytes). Stream path derived from tag.
+type AttachProps = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+fn build_attach(children: Vec<(&str, AttachProps)>) -> Vec<u8> {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    put(&mut comp, "/__properties_version1.0", &[0u8; 32]);
+    for (storage, props) in &children {
+        comp.create_storage(storage).unwrap();
+        let mut cp = vec![0u8; 8];
+        for (e, _) in props {
+            cp.extend_from_slice(e);
+        }
+        put(
+            &mut comp,
+            &format!("{storage}/__properties_version1.0"),
+            &cp,
+        );
+        for (e, stream) in props {
+            if let Some(s) = stream {
+                let tag = u32::from_le_bytes(e[..4].try_into().unwrap());
+                put(&mut comp, &format!("{storage}/__substg1.0_{tag:08X}"), s);
+            }
+        }
+    }
+    comp.into_inner().into_inner()
+}
+fn att_entry(e: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
+    (e, None)
+}
+fn att_stream(e: Vec<u8>, s: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
+    (e, Some(s))
+}
+fn atts(bytes: &[u8]) -> Result<Vec<AttachmentProperties>, EvidenceError> {
+    let inv = inventory(bytes, &Limits::default()).expect("inventory should succeed");
+    attachment_properties(bytes, &inv, &Limits::default())
+}
+fn resolve(bytes: &[u8], path: &str) -> Result<Vec<u8>, EvidenceError> {
+    let inv = inventory(bytes, &Limits::default()).expect("inventory should succeed");
+    resolve_by_value_attachment(bytes, &inv, path, &Limits::default())
+}
+const A0: &str = "/__attach_version1.0_#00000000";
+const A1: &str = "/__attach_version1.0_#00000001";
+#[test]
+fn attachments_duplicates_zero_and_method1_bytes() {
+    let (f0, s0) = att_str(0x3704, "same.txt");
+    let (l0, ls0) = att_str(0x3707, "same long.txt");
+    let (m0, ms0) = att_str(0x370E, "text/plain");
+    let (d0, ds0) = att_bin(0x3701, b"hello", None);
+    let (f1, s1) = att_str(0x3704, "same.txt");
+    let (d1, ds1) = att_bin(0x3701, b"hello", None);
+    let bytes = build_attach(vec![
+        (
+            A0,
+            vec![
+                att_entry(att_int(0x3705, 1)),
+                att_stream(f0, s0),
+                att_stream(l0, ls0),
+                att_stream(m0, ms0),
+                att_stream(d0, ds0),
+            ],
+        ),
+        (
+            A1,
+            vec![
+                att_entry(att_int(0x3705, 1)),
+                att_stream(f1, s1),
+                att_stream(d1, ds1),
+            ],
+        ),
+        ("/__attach_version1.0_#00000002", vec![]),
+    ]);
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let out = attachment_properties(&bytes, &inv, &Limits::default()).unwrap();
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[0].method.as_ref().unwrap().value, 1);
+    assert_eq!(out[0].filename.as_ref().unwrap().value, "same.txt");
+    assert_eq!(
+        out[0].long_filename.as_ref().unwrap().value,
+        "same long.txt"
+    );
+    assert_eq!(out[0].mime_tag.as_ref().unwrap().value, "text/plain");
+    assert_ne!(
+        out[0].filename.as_ref().unwrap().occurrence_index,
+        out[1].filename.as_ref().unwrap().occurrence_index
+    );
+    assert_ne!(out[0].data_occurrence_index, out[1].data_occurrence_index);
+    for attachment in &out {
+        for (id, field) in [
+            (0x3704, &attachment.filename),
+            (0x3707, &attachment.long_filename),
+            (0x370E, &attachment.mime_tag),
+        ] {
+            if let Some(field) = field {
+                let occurrence = &inv.occurrences[field.occurrence_index];
+                assert_eq!(
+                    (occurrence.owner.as_str(), occurrence.property_id),
+                    (attachment.storage_path.as_str(), id)
+                );
+                assert_eq!(
+                    decode_ptyp_string(&bytes, &inv, field.occurrence_index, &Limits::default())
+                        .unwrap(),
+                    field.value
+                );
+            }
+        }
+        if let Some(index) = attachment.data_occurrence_index {
+            let occurrence = &inv.occurrences[index];
+            assert_eq!(
+                (occurrence.owner.as_str(), occurrence.property_id),
+                (attachment.storage_path.as_str(), 0x3701)
+            );
+        }
+    }
+    assert!(out[1].long_filename.is_none() && out[1].mime_tag.is_none());
+    assert_eq!(
+        out[2],
+        AttachmentProperties {
+            storage_path: "/__attach_version1.0_#00000002".into(),
+            ..Default::default()
+        }
+    );
+    assert_eq!(resolve(&bytes, A0).unwrap(), b"hello");
+    assert_eq!(resolve(&bytes, A1).unwrap(), b"hello");
+}
+#[test]
+fn attachments_non_by_value_and_missing_data_reject_resolution() {
+    for method in [0u32, 2, 3, 4, 5, 6, 7, 99, u32::MAX] {
+        let (d, ds) = att_bin(0x3701, b"x", None);
+        let bytes = build_attach(vec![(
+            A0,
+            vec![att_entry(att_int(0x3705, method)), att_stream(d, ds)],
+        )]);
+        // Metadata retains raw method and data index; resolution rejects.
+        let out = atts(&bytes).unwrap();
+        assert_eq!(out[0].method.as_ref().unwrap().value, method);
+        assert!(out[0].data_occurrence_index.is_some());
+        assert!(resolve(&bytes, A0).is_err(), "method {method}");
+    }
+    // Method 1 but no data.
+    let bytes = build_attach(vec![(A0, vec![att_entry(att_int(0x3705, 1))])]);
+    assert!(atts(&bytes).unwrap()[0].data_occurrence_index.is_none());
+    assert!(resolve(&bytes, A0).is_err());
+    // No method.
+    let (d, ds) = att_bin(0x3701, b"x", None);
+    let bytes = build_attach(vec![(A0, vec![att_stream(d, ds)])]);
+    assert!(resolve(&bytes, A0).is_err());
+    // Unknown path / root / recipient paths.
+    assert!(resolve(&bytes, "/").is_err());
+    assert!(resolve(&bytes, "/__recip_version1.0_#00000000").is_err());
+    assert!(resolve(&bytes, "/nope").is_err());
+}
+#[test]
+fn attachments_wrong_types_sizes_and_malformed_names() {
+    // Wrong data type (001F) and wrong declared size.
+    let (d, ds) = att_str(0x3701, "not binary");
+    let bytes = build_attach(vec![(A0, vec![att_stream(d, ds)])]);
+    assert!(inventory(&bytes, &Limits::default()).is_ok());
+    assert!(atts(&bytes).is_err());
+    let (d, ds) = att_bin(0x3701, b"abc", Some(2));
+    let bytes = build_attach(vec![(A0, vec![att_stream(d, ds)])]);
+    assert!(inventory(&bytes, &Limits::default()).is_ok());
+    assert!(atts(&bytes).is_err());
+    assert!(resolve(&bytes, A0).is_err());
+    let (good, good_bytes) = att_bin(0x3701, b"good", None);
+    let (bad, bad_bytes) = att_bin(0x3701, b"bad", Some(2));
+    let mixed = build_attach(vec![
+        (A0, vec![att_stream(good, good_bytes)]),
+        (A1, vec![att_stream(bad, bad_bytes)]),
+    ]);
+    assert!(inventory(&mixed, &Limits::default()).is_ok());
+    assert!(atts(&mixed).is_err());
+    // Wrong method type and String8 filename.
+    let bytes = build_attach(vec![(
+        A0,
+        vec![att_stream(var_entry(0x3705_001F, 6), utf16_stream("1"))],
+    )]);
+    assert!(inventory(&bytes, &Limits::default()).is_ok());
+    assert!(atts(&bytes).is_err());
+    let bytes = build_attach(vec![(
+        A0,
+        vec![att_stream(var_entry(0x3704_001E, 3), b"x\0".to_vec())],
+    )]);
+    assert!(inventory(&bytes, &Limits::default()).is_ok());
+    assert!(atts(&bytes).is_err());
+    // Malformed filename (no final NUL).
+    let bytes = build_attach(vec![(
+        A0,
+        vec![att_stream(
+            var_entry(0x3704_001F, 4),
+            utf16le(&['A' as u16]),
+        )],
+    )]);
+    assert!(atts(&bytes).is_err());
+    // Root/recipient same IDs ignored by attachment_properties.
+    let root = root_only(vec![att_int(0x3705, 1)]);
+    assert!(atts(&root).unwrap().is_empty());
+    let bytes = build_attach(vec![(
+        "/__recip_version1.0_#00000000",
+        vec![att_entry(att_int(0x3705, 1))],
+    )]);
+    assert!(atts(&bytes).unwrap().is_empty());
+}
+#[test]
+fn attachments_missing_stream_and_malformed_name_are_inventory_errors() {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    put(&mut comp, "/__properties_version1.0", &[0u8; 32]);
+    comp.create_storage(A0).unwrap();
+    assert!(inventory(&comp.into_inner().into_inner(), &Limits::default()).is_err());
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    put(&mut comp, "/__properties_version1.0", &[0u8; 32]);
+    comp.create_storage("/__attach_version1.0_bad").unwrap();
+    assert!(inventory(&comp.into_inner().into_inner(), &Limits::default()).is_err());
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    put(&mut comp, "/__properties_version1.0", &[0u8; 32]);
+    comp.create_storage("/__ATTACH_version1.0_#00000000")
+        .unwrap();
+    put(
+        &mut comp,
+        "/__ATTACH_version1.0_#00000000/__properties_version1.0",
+        &[0u8; 8],
+    );
+    assert!(inventory(&comp.into_inner().into_inner(), &Limits::default()).is_err());
+    let duplicate = build_attach(vec![(
+        A0,
+        vec![att_entry(att_int(0x3705, 1)), att_entry(att_int(0x3705, 2))],
+    )]);
+    assert!(inventory(&duplicate, &Limits::default()).is_err());
+    let (missing, _) = att_bin(0x3701, b"missing", None);
+    let missing_data_stream = build_attach(vec![(
+        A0,
+        vec![att_entry(att_int(0x3705, 1)), att_entry(missing)],
+    )]);
+    assert!(inventory(&missing_data_stream, &Limits::default()).is_err());
+}
+#[test]
+fn attachments_forged_stale_locator_and_caps_no_partial() {
+    let (d, ds) = att_bin(0x3701, b"abc", None);
+    let bytes = build_attach(vec![(
+        A0,
+        vec![att_entry(att_int(0x3705, 1)), att_stream(d, ds)],
+    )]);
+    let mut inv = inventory(&bytes, &Limits::default()).unwrap();
+    inv.occurrences[0].flags = 0xDEAD_BEEF;
+    assert!(attachment_properties(&bytes, &inv, &Limits::default()).is_err());
+    assert!(resolve_by_value_attachment(&bytes, &inv, A0, &Limits::default()).is_err());
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    // Forged locator on data occurrence.
+    let mut forged = inv.clone();
+    let di = forged
+        .occurrences
+        .iter()
+        .position(|o| o.property_id == 0x3701)
+        .unwrap();
+    forged.occurrences[di].locator.len += 1;
+    assert!(attachment_properties(&bytes, &forged, &Limits::default()).is_err());
+    assert!(resolve_by_value_attachment(&bytes, &forged, A0, &Limits::default()).is_err());
+    // Stale inventory.
+    let other = build_attach(vec![(A0, vec![att_entry(att_int(0x3705, 2))])]);
+    assert!(attachment_properties(&other, &inv, &Limits::default()).is_err());
+    assert!(resolve_by_value_attachment(&other, &inv, A0, &Limits::default()).is_err());
+    // Caps, and empty-result still verifies.
+    let limits = Limits {
+        max_input_bytes: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        attachment_properties(&bytes, &inv, &limits),
+        Err(EvidenceError::LimitExceeded { .. })
+    ));
+    assert!(matches!(
+        resolve_by_value_attachment(&bytes, &inv, A0, &limits),
+        Err(EvidenceError::LimitExceeded { .. })
+    ));
+    let empty = build_attach(vec![]);
+    let mut einv = inventory(&empty, &Limits::default()).unwrap();
+    einv.entries.clear();
+    assert!(attachment_properties(&empty, &einv, &Limits::default()).is_err());
+    assert_eq!(atts(&empty).unwrap(), Vec::<AttachmentProperties>::new());
+}
