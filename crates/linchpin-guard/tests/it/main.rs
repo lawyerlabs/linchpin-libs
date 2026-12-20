@@ -37,6 +37,21 @@ fn request() -> GuardRequest {
 }
 
 #[test]
+fn fail_mode_defaults_to_fail_closed_and_reports_builder_setting() {
+    assert_eq!(
+        linchpin_guard::Pipeline::builder().build().fail_mode(),
+        FailMode::FailClosed
+    );
+    assert_eq!(
+        linchpin_guard::Pipeline::builder()
+            .fail_mode(FailMode::FailOpen)
+            .build()
+            .fail_mode(),
+        FailMode::FailOpen
+    );
+}
+
+#[test]
 fn empty_pipeline_allows() {
     let (decision, _) = linchpin_guard::Pipeline::builder().build().run(request());
     assert_eq!(decision, Decision::Allow);
