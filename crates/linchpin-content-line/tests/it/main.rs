@@ -123,6 +123,21 @@ fn limits_enforced() {
 }
 
 #[test]
+fn physical_line_limit_stops_before_reading_the_rest() {
+    let limits = Limits {
+        max_physical_lines: 1,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        parse("X:1\r\nY:2\r\nunterminated", &limits),
+        Err(ParseError::TooManyPhysicalLines {
+            limit: 1,
+            actual: 2
+        })
+    ));
+}
+
+#[test]
 fn folded_line_error_identifies_content_line_start() {
     let limits = Limits {
         max_unfolded_line_bytes: 4,
