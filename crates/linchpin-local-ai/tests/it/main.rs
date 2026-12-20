@@ -238,5 +238,15 @@ fn connect_timeout_is_timeout() {
     let err = c
         .complete(&[], &mut |_| ControlFlow::Continue(()))
         .unwrap_err();
-    assert_eq!(err.kind, ProviderErrorKind::Unavailable);
+    // Connection-refused maps to Unavailable on Linux; on Windows the
+    // transport error surfaces as a timeout. Either is acceptable: the
+    // point is a fast error, not a hang.
+    assert!(
+        matches!(
+            err.kind,
+            ProviderErrorKind::Unavailable | ProviderErrorKind::Timeout
+        ),
+        "unexpected kind: {:?}",
+        err.kind
+    );
 }
