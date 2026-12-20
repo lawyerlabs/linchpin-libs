@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::net::IpAddr;
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -152,6 +152,7 @@ impl LocalAiClient {
             .max_redirects(0)
             .timeout_connect(Some(config.connect_timeout))
             .timeout_per_read(Some(config.read_timeout))
+            .timeout_per_write(Some(config.read_timeout))
             .build()
             .new_agent();
         Ok(Self {
@@ -186,68 +187,120 @@ impl LocalAiClient {
         if !(200..300).contains(&response.status().as_u16()) {
             return Err(ProviderError::new(ProviderErrorKind::Unavailable));
         }
-        let mut reader = BufReader::new(response.into_body().into_reader());
+        let mut reader = response.into_body().into_reader();
         let mut total = 0usize;
         let mut full = String::new();
-        let mut line = String::new();
+        let mut line: Vec<u8> = Vec::new();
         loop {
-            line.clear();
-            let n = reader.read_line(&mut line).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::TimedOut {
-                    ProviderError::new(ProviderErrorKind::Timeout)
-                } else {
-                    ProviderError::new(ProviderErrorKind::Unavailable)
-                }
-            })?;
+            // Read at most one byte past the remaining budget, so a
+            // newline-free body is rejected as TooLarge without waiting
+            // for EOF or allocating unboundedly.
+            let remaining = self.config.max_response_bytes.saturating_sub(total);
+            let allowance = (remaining + 1).clamp(1, 8192);
+            let mut chunk = vec![0u8; allowance];
+            let n = reader
+                .by_ref()
+                .take(allowance as u64)
+                .read(&mut chunk)
+                .map_err(map_io_error)?;
             if n == 0 {
                 break;
             }
-            total = total.saturating_add(n);
-            if total > self.config.max_response_bytes {
+            if n > remaining {
                 return Err(ProviderError::new(ProviderErrorKind::TooLarge));
             }
-            let Some(data) = line.trim().strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                break;
-            }
-            if data.is_empty() {
-                continue;
-            }
-            let value: serde_json::Value =
-                serde_json::from_str(data).map_err(|_| bad_response())?;
-            let choices = value
-                .get("choices")
-                .and_then(serde_json::Value::as_array)
-                .filter(|c| !c.is_empty())
-                .ok_or_else(bad_response)?;
-            let delta = choices[0].get("delta").ok_or_else(bad_response)?;
-            if let Some(content) = delta.get("content") {
-                let text = content.as_str().ok_or_else(bad_response)?;
-                if !text.is_empty() {
-                    if sink(text).is_break() {
-                        return Err(ProviderError::new(ProviderErrorKind::Cancelled));
+            total += n;
+            chunk.truncate(n);
+            for &byte in &chunk {
+                if byte == b'\n' {
+                    if handle_line(&line, &mut full, sink)? {
+                        return Ok(full);
                     }
-                    full.push_str(text);
+                    line.clear();
+                } else {
+                    line.push(byte);
                 }
             }
         }
-        Ok(full)
+        // EOF before [DONE] (including empty/non-SSE bodies).
+        Err(bad_response())
     }
+}
+
+/// Process one complete line; returns `Ok(true)` only on `[DONE]`.
+fn handle_line(
+    line: &[u8],
+    full: &mut String,
+    sink: &mut dyn FnMut(&str) -> ControlFlow<()>,
+) -> Result<bool, ProviderError> {
+    let line = std::str::from_utf8(line).map_err(|_| bad_response())?;
+    let Some(data) = line.trim().strip_prefix("data:") else {
+        return Ok(false);
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return Ok(true);
+    }
+    if data.is_empty() {
+        return Ok(false);
+    }
+    let value: serde_json::Value = serde_json::from_str(data).map_err(|_| bad_response())?;
+    let choices = value
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .filter(|c| !c.is_empty())
+        .ok_or_else(bad_response)?;
+    let delta = choices[0]
+        .get("delta")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(bad_response)?;
+    let text = match delta.get("content") {
+        None | Some(serde_json::Value::Null) => return Ok(false),
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => return Err(bad_response()),
+    };
+    if !text.is_empty() {
+        if sink(text).is_break() {
+            return Err(ProviderError::new(ProviderErrorKind::Cancelled));
+        }
+        full.push_str(text);
+    }
+    Ok(false)
 }
 
 fn bad_response() -> ProviderError {
     ProviderError::new(ProviderErrorKind::BadResponse)
 }
 
+fn is_timeout_io(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::TimedOut {
+        return true;
+    }
+    // ureq may wrap a timeout in an io error carrying the ureq error as source.
+    if let Some(inner) = e.get_ref()
+        && let Some(ureq_err) = inner.downcast_ref::<ureq::Error>()
+        && matches!(ureq_err, ureq::Error::Timeout(_))
+    {
+        return true;
+    }
+    false
+}
+
+fn map_io_error(e: std::io::Error) -> ProviderError {
+    if is_timeout_io(&e) {
+        ProviderError::new(ProviderErrorKind::Timeout)
+    } else if e.kind() == std::io::ErrorKind::InvalidData {
+        bad_response()
+    } else {
+        ProviderError::new(ProviderErrorKind::Unavailable)
+    }
+}
+
 fn map_ureq_error(err: ureq::Error) -> ProviderError {
     match err {
         ureq::Error::Timeout(_) => ProviderError::new(ProviderErrorKind::Timeout),
-        ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-            ProviderError::new(ProviderErrorKind::Timeout)
-        }
+        ureq::Error::Io(e) if is_timeout_io(&e) => ProviderError::new(ProviderErrorKind::Timeout),
+        ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => bad_response(),
         _ => ProviderError::new(ProviderErrorKind::Unavailable),
     }
 }

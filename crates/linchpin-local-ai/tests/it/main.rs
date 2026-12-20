@@ -79,26 +79,94 @@ fn redirect_is_not_followed() {
 
 #[test]
 fn proxy_env_vars_are_ignored() {
-    // SAFETY: only this test mutates proxy env vars.
-    unsafe {
-        std::env::set_var("HTTP_PROXY", "http://127.0.0.1:1");
-        std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:1");
-        std::env::set_var("ALL_PROXY", "http://127.0.0.1:1");
+    if std::env::var_os("LINCHPIN_LOCAL_AI_PROXY_CHILD").is_some() {
+        let port = serve_once(
+            http_response("200 OK", &sse_body()),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let result = client(port).complete(&[ChatMessage::User("hi".into())], &mut |_| {
+            ControlFlow::Continue(())
+        });
+        assert_eq!(result.unwrap(), "Hello");
+        return;
     }
-    let port = serve_once(
-        http_response("200 OK", &sse_body()),
-        Arc::new(AtomicUsize::new(0)),
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("proxy_env_vars_are_ignored")
+        .arg("--nocapture")
+        .env("LINCHPIN_LOCAL_AI_PROXY_CHILD", "1")
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("http_proxy", "http://127.0.0.1:1")
+        .env("https_proxy", "http://127.0.0.1:1")
+        .env("ALL_PROXY", "http://127.0.0.1:1")
+        .env("all_proxy", "http://127.0.0.1:1")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "child failed: {:?}", output);
+}
+
+fn err_for_body(body: &str) -> ProviderErrorKind {
+    let port = serve_once(http_response("200 OK", body), Arc::new(AtomicUsize::new(0)));
+    client(port)
+        .complete(&[], &mut |_| ControlFlow::Continue(()))
+        .unwrap_err()
+        .kind
+}
+
+#[test]
+fn endpoint_validation_edges() {
+    let ok = |e: &str| LocalAiClient::new(e, "m", ClientConfig::default()).is_ok();
+    let bad = |e: &str| LocalAiClient::new(e, "m", ClientConfig::default()).is_err();
+    assert!(ok("http://[::1]:8080"));
+    assert!(ok("http://127.0.0.2:8080"));
+    assert!(bad("http://[::2]:8080"));
+    assert!(bad("http://127.0.0.1:0"));
+    assert!(bad("http://127.0.0.1:"));
+    assert!(bad("http://127.0.0.1:65536"));
+    assert!(bad("http://127.0.0.1:99999999999999999999"));
+    assert!(bad("http://user@127.0.0.1:8080"));
+    assert!(bad("http://127.0.0.1:8080?x=1"));
+    assert!(bad("http://127.0.0.1:8080/path"));
+}
+
+#[test]
+fn role_only_and_null_content_chunks_are_ok() {
+    let body = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n\
+                data: {\"choices\":[{\"delta\":{\"content\":null}}]}\n\n\
+                data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
+                data: [DONE]\n\n";
+    let port = serve_once(http_response("200 OK", body), Arc::new(AtomicUsize::new(0)));
+    assert_eq!(
+        client(port)
+            .complete(&[], &mut |_| ControlFlow::Continue(()))
+            .unwrap(),
+        "hi"
     );
-    let result = client(port).complete(&[ChatMessage::User("hi".into())], &mut |_| {
-        ControlFlow::Continue(())
-    });
-    assert_eq!(result.unwrap(), "Hello");
-    // SAFETY: only this test mutates proxy env vars.
-    unsafe {
-        std::env::remove_var("HTTP_PROXY");
-        std::env::remove_var("HTTPS_PROXY");
-        std::env::remove_var("ALL_PROXY");
-    }
+}
+
+#[test]
+fn malformed_delta_is_bad_response() {
+    assert_eq!(
+        err_for_body("data: {\"choices\":[{\"delta\":\"x\"}]}\n\ndata: [DONE]\n\n"),
+        ProviderErrorKind::BadResponse
+    );
+    assert_eq!(
+        err_for_body("data: {\"choices\":[{\"delta\":{\"content\":42}}]}\n\ndata: [DONE]\n\n"),
+        ProviderErrorKind::BadResponse
+    );
+}
+
+#[test]
+fn eof_without_done_is_bad_response() {
+    assert_eq!(err_for_body(""), ProviderErrorKind::BadResponse);
+    assert_eq!(
+        err_for_body("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"),
+        ProviderErrorKind::BadResponse
+    );
 }
 
 #[test]
