@@ -82,3 +82,45 @@ fn pass_through_preserves_request() {
     assert_eq!(decision, Decision::Allow);
     assert_eq!(out, request());
 }
+
+struct RefuseToolResults;
+
+impl Stage for RefuseToolResults {
+    fn name(&self) -> &'static str {
+        "refuse_tool_results"
+    }
+
+    fn run(&self, request: GuardRequest) -> Result<StageOutcome, GuardError> {
+        if request
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Tool)
+        {
+            return Ok(StageOutcome::Block(BlockCode::STAGE_REFUSED));
+        }
+        Ok(StageOutcome::Continue(request))
+    }
+}
+
+#[test]
+fn stages_can_distinguish_tool_results_from_user_text() {
+    let user_request = request();
+    let mut tool_request = user_request.clone();
+    tool_request.messages[0].role = Role::Tool;
+
+    let pipeline = linchpin_guard::Pipeline::builder()
+        .stage(PassThrough)
+        .stage(RefuseToolResults)
+        .build();
+    let (decision, _) = pipeline.run(user_request);
+    assert_eq!(decision, Decision::Allow);
+    let (decision, _) = pipeline.run(tool_request.clone());
+    assert_eq!(decision, Decision::Block(BlockCode::STAGE_REFUSED));
+
+    let pass_through = linchpin_guard::Pipeline::builder()
+        .stage(PassThrough)
+        .build();
+    let (decision, forwarded) = pass_through.run(tool_request.clone());
+    assert_eq!(decision, Decision::Allow);
+    assert_eq!(forwarded, tool_request);
+}
