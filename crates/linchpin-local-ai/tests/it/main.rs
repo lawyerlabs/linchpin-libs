@@ -13,8 +13,16 @@ fn serve_once(response: Vec<u8>, hits: Arc<AtomicUsize>) -> u16 {
     thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
             hits.fetch_add(1, Ordering::SeqCst);
-            // Respond without reading the request first: the OS buffers
-            // it, and reading first races the client on Windows.
+            // Consume the request headers before responding: closing
+            // the socket with unread request data resets the connection.
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
             let _ = stream.write_all(&response);
             let _ = stream.flush();
         }
