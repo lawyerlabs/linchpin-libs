@@ -25,6 +25,15 @@
 //!   terminator does not create an extra record. An empty line is a
 //!   record with one empty cell. Empty input yields no records.
 //!
+//! [`Record::byte_range`] is a half-open `Range<usize>` into the original
+//! input (BOM included in the coordinate space): it starts at the record's
+//! first byte and ends just past its terminator (LF or CRLF), or at the
+//! original input length for a final unterminated record. The leading BOM
+//! is excluded from the first record's range. Successive record ranges are
+//! contiguous and ordered; a BOM-only input yields no records.
+//! Slice the original input using these ranges. Parsing a later slice as a
+//! separate file can treat a leading U+FEFF in that slice as a BOM.
+//!
 //! [`Record::start_line`] and [`Record::end_line`] are exact 1-based
 //! physical lines: `start_line` is the line of the record's first byte;
 //! `end_line` is the line containing the record's last byte (for a
@@ -54,11 +63,17 @@ impl Default for Limits {
     }
 }
 
+/// One parsed record and its coordinates in the original source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     pub cells: Vec<String>,
     pub start_line: usize,
     pub end_line: usize,
+    /// Half-open byte range into the original input, terminator included.
+    /// Offsets are relative to the original input; a leading BOM is excluded
+    /// from the first record. A final unterminated record ends at the
+    /// original input length.
+    pub byte_range: std::ops::Range<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,21 +182,27 @@ pub fn parse(input: &[u8], limits: &Limits) -> Result<Vec<Record>, ParseError> {
             cells.push(std::mem::take(cell));
             Ok(())
         };
+    let bom_len = input.len() - bytes.len();
     let finish_record = |records: &mut Vec<Record>,
                          cells: &mut Vec<String>,
                          limits: &Limits,
                          start: usize,
-                         end: usize|
+                         end: usize,
+                         byte_end: usize|
      -> Result<(), ParseError> {
         if records.len() >= limits.max_records {
             return Err(ParseError::TooManyRecords {
                 limit: limits.max_records,
             });
         }
+        // Start is the previous record's end (contiguity), or just past a
+        // leading BOM for the first record.
+        let byte_start = records.last().map(|r| r.byte_range.end).unwrap_or(bom_len);
         records.push(Record {
             cells: std::mem::take(cells),
             start_line: start,
             end_line: end,
+            byte_range: byte_start..byte_end + bom_len,
         });
         Ok(())
     };
@@ -215,7 +236,7 @@ pub fn parse(input: &[u8], limits: &Limits) -> Result<Vec<Record>, ParseError> {
                     }
                     b'\n' => {
                         push_cell(&mut cells, &mut cell, limits)?;
-                        finish_record(&mut records, &mut cells, limits, record_start, line)?;
+                        finish_record(&mut records, &mut cells, limits, record_start, line, i + 1)?;
                         line += 1;
                         record_start = line;
                         pending = false;
@@ -224,7 +245,14 @@ pub fn parse(input: &[u8], limits: &Limits) -> Result<Vec<Record>, ParseError> {
                     b'\r' => {
                         if bytes.get(i + 1) == Some(&b'\n') {
                             push_cell(&mut cells, &mut cell, limits)?;
-                            finish_record(&mut records, &mut cells, limits, record_start, line)?;
+                            finish_record(
+                                &mut records,
+                                &mut cells,
+                                limits,
+                                record_start,
+                                line,
+                                i + 2,
+                            )?;
                             line += 1;
                             record_start = line;
                             pending = false;
@@ -252,7 +280,7 @@ pub fn parse(input: &[u8], limits: &Limits) -> Result<Vec<Record>, ParseError> {
                 }
                 b'\n' => {
                     push_cell(&mut cells, &mut cell, limits)?;
-                    finish_record(&mut records, &mut cells, limits, record_start, line)?;
+                    finish_record(&mut records, &mut cells, limits, record_start, line, i + 1)?;
                     line += 1;
                     record_start = line;
                     pending = false;
@@ -262,7 +290,7 @@ pub fn parse(input: &[u8], limits: &Limits) -> Result<Vec<Record>, ParseError> {
                 b'\r' => {
                     if bytes.get(i + 1) == Some(&b'\n') {
                         push_cell(&mut cells, &mut cell, limits)?;
-                        finish_record(&mut records, &mut cells, limits, record_start, line)?;
+                        finish_record(&mut records, &mut cells, limits, record_start, line, i + 2)?;
                         line += 1;
                         record_start = line;
                         pending = false;
@@ -322,7 +350,7 @@ pub fn parse(input: &[u8], limits: &Limits) -> Result<Vec<Record>, ParseError> {
                 }
                 b'\n' => {
                     push_cell(&mut cells, &mut cell, limits)?;
-                    finish_record(&mut records, &mut cells, limits, record_start, line)?;
+                    finish_record(&mut records, &mut cells, limits, record_start, line, i + 1)?;
                     line += 1;
                     record_start = line;
                     pending = false;
@@ -332,7 +360,7 @@ pub fn parse(input: &[u8], limits: &Limits) -> Result<Vec<Record>, ParseError> {
                 b'\r' => {
                     if bytes.get(i + 1) == Some(&b'\n') {
                         push_cell(&mut cells, &mut cell, limits)?;
-                        finish_record(&mut records, &mut cells, limits, record_start, line)?;
+                        finish_record(&mut records, &mut cells, limits, record_start, line, i + 2)?;
                         line += 1;
                         record_start = line;
                         pending = false;
@@ -353,14 +381,28 @@ pub fn parse(input: &[u8], limits: &Limits) -> Result<Vec<Record>, ParseError> {
         }),
         State::QuoteInQuoted | State::Unquoted => {
             push_cell(&mut cells, &mut cell, limits)?;
-            finish_record(&mut records, &mut cells, limits, record_start, line)
+            finish_record(
+                &mut records,
+                &mut cells,
+                limits,
+                record_start,
+                line,
+                bytes.len(),
+            )
         }
         State::FieldStart => {
             // EOF: pending means input ended after a comma (trailing empty
             // cell) — but not after a terminator (pending reset there).
             if pending {
                 push_cell(&mut cells, &mut cell, limits)?;
-                finish_record(&mut records, &mut cells, limits, record_start, line)
+                finish_record(
+                    &mut records,
+                    &mut cells,
+                    limits,
+                    record_start,
+                    line,
+                    bytes.len(),
+                )
             } else {
                 Ok(())
             }
