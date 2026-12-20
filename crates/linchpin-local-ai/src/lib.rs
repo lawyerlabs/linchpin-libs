@@ -193,9 +193,7 @@ impl LocalAiClient {
         loop {
             line.clear();
             let n = reader.read_line(&mut line).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::Interrupted
-                {
+                if e.kind() == std::io::ErrorKind::TimedOut {
                     ProviderError::new(ProviderErrorKind::Timeout)
                 } else {
                     ProviderError::new(ProviderErrorKind::Unavailable)
@@ -247,10 +245,7 @@ fn bad_response() -> ProviderError {
 fn map_ureq_error(err: ureq::Error) -> ProviderError {
     match err {
         ureq::Error::Timeout(_) => ProviderError::new(ProviderErrorKind::Timeout),
-        ureq::Error::Io(e)
-            if e.kind() == std::io::ErrorKind::TimedOut
-                || e.kind() == std::io::ErrorKind::Interrupted =>
-        {
+        ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::TimedOut => {
             ProviderError::new(ProviderErrorKind::Timeout)
         }
         _ => ProviderError::new(ProviderErrorKind::Unavailable),
