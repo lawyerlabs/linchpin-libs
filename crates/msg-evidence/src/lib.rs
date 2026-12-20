@@ -377,11 +377,16 @@ pub fn inventory(input: &[u8], limits: &Limits) -> Result<Inventory, EvidenceErr
                 what: "entry count".to_owned(),
             });
         }
-        let Some(path) = entry.path().to_str().map(str::to_owned) else {
+        let Some(path) = entry.path().to_str() else {
             return Err(EvidenceError::Malformed(
                 "non-UTF-8 CFB entry path".to_owned(),
             ));
         };
+        // `cfb` reports platform separators (backslash on Windows); all
+        // inventory logic and output use canonical slash-separated paths.
+        // Replacing only the platform separator leaves other characters,
+        // including backslashes in names on Unix, untouched.
+        let path = path.replace(std::path::MAIN_SEPARATOR, "/");
         if entry.is_stream() && entry.name() == PROP_STREAM {
             prop_streams.push(path.clone());
         }

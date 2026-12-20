@@ -116,6 +116,29 @@ fn inventory_and_verify_roundtrip() {
 }
 
 #[test]
+fn inventory_paths_use_canonical_slashes() {
+    // Regression: on Windows `cfb` entry paths use backslashes, which broke
+    // the slash-based owner/root/value-path logic below. Every reported
+    // path, owner and locator must be slash-separated on any platform.
+    let inv = inventory(&fixture(), &Limits::default()).unwrap();
+    assert!(
+        inv.entries
+            .iter()
+            .all(|e| e.path.starts_with('/') && !e.path.contains('\\'))
+    );
+    assert!(inv.entries.iter().any(|e| {
+        e.path == "/__recip_version1.0_#00000000/__properties_version1.0"
+            && e.kind == EntryKind::Stream
+    }));
+    assert!(inv.occurrences.iter().all(|o| {
+        o.owner.starts_with('/')
+            && !o.owner.contains('\\')
+            && o.locator.stream_path.starts_with('/')
+            && !o.locator.stream_path.contains('\\')
+    }));
+}
+
+#[test]
 fn verify_rejects_tampered_bytes() {
     let mut bytes = fixture();
     let inv = inventory(&bytes, &Limits::default()).unwrap();
