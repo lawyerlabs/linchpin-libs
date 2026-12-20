@@ -97,8 +97,19 @@ claim beyond what the checks below actually do.
   bytes only for method exactly 1 with validated data; all other methods,
   missing data/method, and forged/stale inventories are errors. Attachment
   storages with malformed names or missing property streams are inventory
-  errors. Each resolver call revalidates the file; multi-attachment throughput
-  and header counts are unqualified. No MSG parity or conversion claim is made.
+  errors. `resolve_by_value_attachments` returns one ordered result per
+  storage (duplicates preserved) carrying the same metadata plus an explicit
+  status: by-value bytes only when method is exactly 1 and validated data
+  exists, otherwise missing method, unsupported raw method, or missing data
+  for method 1 — with no content returned for non-by-value statuses and no
+  path/reference following. Inventory validation probes referenced streams.
+  It reuses `attachment_properties` (whole-inventory
+  verification, no partial success on any error), then reads each selected
+  stream for output from a single `CompoundFile` on the same input, bounded per
+  stream and cumulatively by existing limits. No conversion, completeness,
+  firm-use or end-to-end timing claim is made. Each resolver call revalidates
+  the file; multi-attachment throughput and header counts are unqualified.
+  No MSG parity or conversion claim is made.
 - No full `.msg` parity and no hostile-CFB qualification is claimed.
 
 ## Limitations (not established)

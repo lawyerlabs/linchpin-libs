@@ -10,8 +10,8 @@
 //! timezones and makes no `.eml` parity claim.
 //!
 //! `message_text`, `recipient_properties`, `sender_properties`,
-//! `message_times`, `attachment_properties` and
-//! `resolve_by_value_attachment` are the only field-semantic adapters: they map a fixed set
+//! `message_times`, `attachment_properties`,
+//! `resolve_by_value_attachment` and `resolve_by_value_attachments` are the only field-semantic adapters: they map a fixed set
 //! of MS-OXPROPS property IDs to strict values, retaining each occurrence
 //! index for citation via the verified inventory. See their docs for scope
 //! and strict limitations.
@@ -1316,6 +1316,112 @@ pub fn resolve_by_value_attachment(
         occ.locator.offset,
         occ.locator.len,
     )
+}
+
+/// Outcome for one attachment storage in `resolve_by_value_attachments`.
+/// Content is returned only for `ByValue`. Inventory validation probes
+/// referenced streams; paths and references are never followed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentBatchStatus {
+    /// Method is exactly 1 and validated data was present; bytes are the
+    /// complete verified data stream (possibly empty).
+    ByValue { data: Vec<u8> },
+    /// No `PidTagAttachMethod` occurrence for this storage.
+    MissingMethod,
+    /// Method present but not exactly 1; raw value retained.
+    UnsupportedMethod { method: u32 },
+    /// Method is exactly 1 but no `PidTagAttachDataBinary` occurrence.
+    MissingData,
+}
+
+/// One ordered batch result: the `attachment_properties` metadata for a
+/// storage plus its resolution status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentResolution {
+    pub properties: AttachmentProperties,
+    pub status: AttachmentBatchStatus,
+}
+
+/// Resolve every direct-root attachment storage in one pass, in
+/// `attachment_properties` order, one result per storage (duplicates kept
+/// as separate occurrences). Reuses `attachment_properties(input, inv,
+/// limits)`, which verifies the entire inventory and validates metadata;
+/// any invalid property type/size, invalid inventory, tampering, invalid
+/// input/limits or stream failure is an error with no partial success.
+/// Then opens a single `CompoundFile` on the same immutable `input` and
+/// reads each selected verified full data stream once via `read_stream`.
+/// Each data occurrence's index, owner, type, size and locator are checked
+/// against the verified inventory before reading. After verification,
+/// content is read for output only when method is 1 and data exists; missing/unsupported methods
+/// and missing data are statuses with no returned data, and missing data is
+/// never conflated with empty bytes. Validation can still reject malformed
+/// properties or streams belonging to an unsupported method. Each stream is bounded by
+/// `max_stream_bytes`; cumulative selected bytes by `max_referenced_bytes`.
+pub fn resolve_by_value_attachments(
+    input: &[u8],
+    inv: &Inventory,
+    limits: &Limits,
+) -> Result<Vec<AttachmentResolution>, EvidenceError> {
+    let props = attachment_properties(input, inv, limits)?;
+    let mut comp = CompoundFile::open_strict(Cursor::new(input)).map_err(io_err)?;
+    let mut cumulative: u64 = 0;
+    let mut out = Vec::with_capacity(props.len());
+    for att in props {
+        let status = match att.method.as_ref() {
+            None => AttachmentBatchStatus::MissingMethod,
+            Some(m) if m.value != 1 => AttachmentBatchStatus::UnsupportedMethod { method: m.value },
+            Some(_) => {
+                let Some(idx) = att.data_occurrence_index else {
+                    out.push(AttachmentResolution {
+                        properties: att,
+                        status: AttachmentBatchStatus::MissingData,
+                    });
+                    continue;
+                };
+                let occ = inv.occurrences.get(idx).ok_or_else(|| {
+                    EvidenceError::Malformed(format!(
+                        "attachment {}: data occurrence index {idx} out of range",
+                        att.storage_path
+                    ))
+                })?;
+                if occ.owner != att.storage_path || occ.property_id != PID_TAG_ATTACH_DATA_BINARY {
+                    return Err(EvidenceError::Malformed(format!(
+                        "attachment {}: data occurrence {idx} owner/id mismatch",
+                        att.storage_path
+                    )));
+                }
+                validate_binary_data_occ(occ)?;
+                cumulative = cumulative.checked_add(occ.locator.len).ok_or_else(|| {
+                    EvidenceError::LimitExceeded {
+                        what: "cumulative selected attachment bytes overflow".to_owned(),
+                    }
+                })?;
+                if cumulative > limits.max_referenced_bytes as u64 {
+                    return Err(EvidenceError::LimitExceeded {
+                        what: format!(
+                            "cumulative selected attachment bytes {cumulative} exceed max_referenced_bytes {}",
+                            limits.max_referenced_bytes
+                        ),
+                    });
+                }
+                let data = read_stream(&mut comp, &occ.locator.stream_path, limits)?;
+                if data.len() as u64 != occ.locator.len {
+                    return Err(EvidenceError::Malformed(format!(
+                        "attachment {}: read {} bytes but locator len is {}",
+                        att.storage_path,
+                        data.len(),
+                        occ.locator.len
+                    )));
+                }
+                AttachmentBatchStatus::ByValue { data }
+            }
+        };
+        out.push(AttachmentResolution {
+            properties: att,
+            status,
+        });
+    }
+    Ok(out)
 }
 
 /// Resolve one occurrence only if `inv` regenerates exactly from `input`.
