@@ -31,16 +31,22 @@ fn unicode_folding_preserves_text_and_physical_range() {
 fn quoted_parameter_with_separators() {
     let lines = parse_default("ATTENDEE;CN=\"Doe, John: Dr\";ROLE=REQ:mailto:a@b\r\n").unwrap();
     assert_eq!(lines[0].parameters[0].name, "CN");
-    assert_eq!(lines[0].parameters[0].values, ["Doe, John: Dr"]);
-    assert_eq!(lines[0].parameters[1].values, ["REQ"]);
+    assert_eq!(lines[0].parameters[0].raw_value, "\"Doe, John: Dr\"");
+    assert_eq!(lines[0].parameters[1].raw_value, "REQ");
     assert_eq!(lines[0].value, "mailto:a@b");
 }
 
 #[test]
 fn multi_value_parameter_and_raw_value_preserved() {
     let lines = parse_default("X-P;K=a,b,c:raw;value:kept\r\n").unwrap();
-    assert_eq!(lines[0].parameters[0].values, ["a", "b", "c"]);
+    assert_eq!(lines[0].parameters[0].raw_value, "a,b,c");
     assert_eq!(lines[0].value, "raw;value:kept");
+}
+
+#[test]
+fn vcard_parameter_comma_stays_in_the_raw_value() {
+    let lines = parse_default("ADR;LABEL=123 Main St, Suite 5:;;;;;;\r\n").unwrap();
+    assert_eq!(lines[0].parameters[0].raw_value, "123 Main St, Suite 5");
 }
 
 #[test]
@@ -69,7 +75,7 @@ fn malformed_inputs_rejected() {
 #[test]
 fn parameter_values_can_contain_equals_or_be_empty() {
     let lines = parse_default("X;P=a=b,:value\r\n").unwrap();
-    assert_eq!(lines[0].parameters[0].values, ["a=b", ""]);
+    assert_eq!(lines[0].parameters[0].raw_value, "a=b,");
 }
 
 #[test]
@@ -91,12 +97,12 @@ fn limits_enforced() {
         Err(ParseError::InputTooLarge { .. })
     ));
     let limits = Limits {
-        max_values_per_parameter: 1,
+        max_segments_per_parameter: 1,
         ..Limits::default()
     };
     assert!(matches!(
         parse("X;P=a,b:1\r\n", &limits),
-        Err(ParseError::TooManyParameterValues { .. })
+        Err(ParseError::TooManyParameterSegments { .. })
     ));
     let limits = Limits {
         max_parameters: 1,

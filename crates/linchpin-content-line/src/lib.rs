@@ -9,8 +9,8 @@
 //! This crate does **not** provide iCalendar or vCard semantics: no
 //! component nesting, property/value decoding, text unescaping,
 //! date/time parsing, or validity of property names / parameter names.
-//! Values are returned raw (unfolded only); parameter values have only
-//! their surrounding DQUOTE removed. Nothing is decoded or invented.
+//! Property and parameter values are returned raw (unfolded only).
+//! Nothing is decoded or invented.
 //!
 //! Malformed or unsupported syntax is rejected with a typed
 //! [`ParseError`]. Where applicable, its line is the 1-based starting
@@ -31,7 +31,7 @@ pub struct Limits {
     pub max_physical_lines: usize,
     pub max_unfolded_line_bytes: usize,
     pub max_parameters: usize,
-    pub max_values_per_parameter: usize,
+    pub max_segments_per_parameter: usize,
 }
 
 impl Default for Limits {
@@ -41,18 +41,18 @@ impl Default for Limits {
             max_physical_lines: 10_000,
             max_unfolded_line_bytes: 16_384,
             max_parameters: 64,
-            max_values_per_parameter: 256,
+            max_segments_per_parameter: 256,
         }
     }
 }
 
-/// One parameter: name as written, and its values in order. Values
-/// that were quoted have only the surrounding quotes removed; no
-/// other decoding is performed.
+/// One parameter: its name and complete raw value as written. A comma
+/// can have different meanings in iCalendar and vCard, so the consumer
+/// interprets separators and quotes using the property-specific grammar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parameter {
     pub name: String,
-    pub values: Vec<String>,
+    pub raw_value: String,
 }
 
 /// One unfolded content line, with the 1-based physical line range it
@@ -87,7 +87,7 @@ pub enum ParseError {
         line: usize,
         limit: usize,
     },
-    TooManyParameterValues {
+    TooManyParameterSegments {
         line: usize,
         limit: usize,
     },
@@ -116,8 +116,8 @@ impl fmt::Display for ParseError {
             Self::TooManyParameters { line, limit } => {
                 write!(f, "line {line} has more than {limit} parameters")
             }
-            Self::TooManyParameterValues { line, limit } => {
-                write!(f, "line {line} has more than {limit} parameter values")
+            Self::TooManyParameterSegments { line, limit } => {
+                write!(f, "line {line} has more than {limit} parameter segments")
             }
             Self::Malformed { line, message } => write!(f, "line {line}: {message}"),
         }
@@ -283,7 +283,7 @@ fn split_unquoted(text: &str, delim: u8) -> Result<Vec<&str>, &'static str> {
     Ok(parts)
 }
 
-fn parse_param_value(raw: &str, line: usize) -> Result<String, ParseError> {
+fn validate_param_value(raw: &str, line: usize) -> Result<(), ParseError> {
     if let Some(stripped) = raw.strip_prefix('"') {
         let Some(inner) = stripped.strip_suffix('"') else {
             return Err(malformed(line, "unterminated quoted parameter value"));
@@ -294,7 +294,7 @@ fn parse_param_value(raw: &str, line: usize) -> Result<String, ParseError> {
                 "invalid character in quoted parameter value",
             ));
         }
-        return Ok(inner.to_owned());
+        return Ok(());
     }
     if raw.contains('"')
         || raw
@@ -306,7 +306,7 @@ fn parse_param_value(raw: &str, line: usize) -> Result<String, ParseError> {
             "invalid character in unquoted parameter value",
         ));
     }
-    Ok(raw.to_owned())
+    Ok(())
 }
 
 fn parse_parameters(
@@ -333,19 +333,18 @@ fn parse_parameters(
             return Err(malformed(line, "parameter name is not a token"));
         }
         let raw_values = split_unquoted(values_text, b',').map_err(|m| malformed(line, m))?;
-        if raw_values.len() > limits.max_values_per_parameter {
-            return Err(ParseError::TooManyParameterValues {
+        if raw_values.len() > limits.max_segments_per_parameter {
+            return Err(ParseError::TooManyParameterSegments {
                 line,
-                limit: limits.max_values_per_parameter,
+                limit: limits.max_segments_per_parameter,
             });
         }
-        let mut values = Vec::with_capacity(raw_values.len());
         for raw in raw_values {
-            values.push(parse_param_value(raw, line)?);
+            validate_param_value(raw, line)?;
         }
         out.push(Parameter {
             name: name.to_owned(),
-            values,
+            raw_value: values_text.to_owned(),
         });
     }
     Ok(out)
