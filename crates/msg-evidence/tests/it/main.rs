@@ -1026,3 +1026,215 @@ fn recipients_forged_inventory_errors() {
         );
     }
 }
+
+// --- sender_properties ---
+use msg_evidence::{SenderProperties, sender_properties};
+fn senders(bytes: &[u8]) -> Result<SenderProperties, EvidenceError> {
+    let inv = inventory(bytes, &Limits::default()).expect("inventory should succeed");
+    sender_properties(bytes, &inv, &Limits::default())
+}
+#[test]
+fn sender_distinct_and_identical_groups() {
+    let mk = |id: u16, t: &str| prop(id, t);
+    let bytes = build_text_fixture(
+        vec![
+            mk(0x0C1A, "Sender A"),
+            mk(0x0C1E, "SMTP"),
+            mk(0x0C1F, "a@example.test"),
+            mk(0x5D01, "a@example.test"),
+            mk(0x0042, "Repr B"),
+            mk(0x0064, "EX"),
+            mk(0x0065, "b"),
+            mk(0x5D02, "b@example.test"),
+        ],
+        vec![],
+    );
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let out = sender_properties(&bytes, &inv, &Limits::default()).unwrap();
+    assert_eq!(out.sender.name.as_ref().unwrap().value, "Sender A");
+    assert_eq!(out.sent_representing.name.as_ref().unwrap().value, "Repr B");
+    assert_eq!(out.sender.address_type.as_ref().unwrap().value, "SMTP");
+    assert_eq!(
+        out.sent_representing.address_type.as_ref().unwrap().value,
+        "EX"
+    );
+    assert_eq!(
+        out.sender.smtp_address.as_ref().unwrap().value,
+        "a@example.test"
+    );
+    assert_eq!(
+        out.sent_representing.smtp_address.as_ref().unwrap().value,
+        "b@example.test"
+    );
+    assert_eq!(
+        out.sender.email_address.as_ref().unwrap().value,
+        "a@example.test"
+    );
+    assert_eq!(
+        out.sent_representing.email_address.as_ref().unwrap().value,
+        "b"
+    );
+    // indices distinct and consistent with ids/owner/type
+    let mut seen = std::collections::HashSet::new();
+    for (f, id) in [
+        (&out.sender.name, 0x0C1A),
+        (&out.sender.address_type, 0x0C1E),
+        (&out.sender.email_address, 0x0C1F),
+        (&out.sender.smtp_address, 0x5D01),
+        (&out.sent_representing.name, 0x0042),
+        (&out.sent_representing.address_type, 0x0064),
+        (&out.sent_representing.email_address, 0x0065),
+        (&out.sent_representing.smtp_address, 0x5D02),
+    ] {
+        let f = f.as_ref().unwrap();
+        assert!(seen.insert(f.occurrence_index));
+        let o = &inv.occurrences[f.occurrence_index];
+        assert_eq!(
+            (o.owner.as_str(), o.property_id, o.property_type),
+            ("/", id, 0x001F)
+        );
+        assert_eq!(
+            decode_ptyp_string(&bytes, &inv, f.occurrence_index, &Limits::default()).unwrap(),
+            f.value
+        );
+    }
+    // Identical values in both groups remain distinct occurrences.
+    let bytes = build_text_fixture(
+        vec![
+            prop(0x0C1A, "Same"),
+            prop(0x0042, "Same"),
+            prop(0x0C1F, "x"),
+            prop(0x0065, "x"),
+        ],
+        vec![],
+    );
+    let out = senders(&bytes).unwrap();
+    assert_eq!(out.sender.name.as_ref().unwrap().value, "Same");
+    assert_eq!(out.sent_representing.name.as_ref().unwrap().value, "Same");
+    assert_ne!(
+        out.sender.name.as_ref().unwrap().occurrence_index,
+        out.sent_representing
+            .name
+            .as_ref()
+            .unwrap()
+            .occurrence_index
+    );
+}
+#[test]
+fn sender_independently_absent_and_child_only_ignored() {
+    let out = senders(&build_text_fixture(
+        vec![prop(0x0C1A, "OnlySender")],
+        vec![],
+    ))
+    .unwrap();
+    assert!(
+        out.sender.name.is_some()
+            && out.sender.smtp_address.is_none()
+            && out.sent_representing.name.is_none()
+    );
+    let out = senders(&build_text_fixture(
+        vec![],
+        vec![
+            (
+                "/__recip_version1.0_#00000000",
+                vec![prop(0x0C1A, "Child"), prop(0x0042, "Child")],
+            ),
+            (
+                "/__attach_version1.0_#00000000",
+                vec![prop(0x5D01, "Child"), prop(0x5D02, "Child")],
+            ),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(out, SenderProperties::default());
+    // Empty groups still succeed on valid empty root.
+    assert_eq!(
+        senders(&build_text_fixture(vec![], vec![])).unwrap(),
+        SenderProperties::default()
+    );
+}
+#[test]
+fn sender_wrong_type_string8_and_malformed_are_errors() {
+    for bad in [
+        vec![Prop {
+            pid: 0x0C1A,
+            typ: 0x001E,
+            stream: b"x\0".to_vec(),
+        }],
+        vec![Prop {
+            pid: 0x5D02,
+            typ: 0x001E,
+            stream: b"x\0".to_vec(),
+        }],
+        vec![Prop {
+            pid: 0x0065,
+            typ: 0x0102,
+            stream: b"x".to_vec(),
+        }],
+        vec![Prop {
+            pid: 0x0C1F,
+            typ: 0x001F,
+            stream: utf16le(&['A' as u16]),
+        }],
+        vec![Prop {
+            pid: 0x0042,
+            typ: 0x001F,
+            stream: vec![0x41, 0x00, 0x42],
+        }],
+        vec![Prop {
+            pid: 0x5D01,
+            typ: 0x001F,
+            stream: utf16le(&[0xD800, 0]),
+        }],
+    ] {
+        let bytes = build_text_fixture(bad, vec![]);
+        assert!(inventory(&bytes, &Limits::default()).is_ok());
+        assert!(senders(&bytes).is_err());
+    }
+}
+#[test]
+fn sender_forged_stale_and_locator_tampering_no_partial_success() {
+    let bytes = build_text_fixture(vec![prop(0x0C1A, "S"), prop(0x0042, "R")], vec![]);
+    let mut inv = inventory(&bytes, &Limits::default()).unwrap();
+    inv.occurrences[0].flags = 0xDEAD_BEEF;
+    assert!(sender_properties(&bytes, &inv, &Limits::default()).is_err());
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let other = build_text_fixture(vec![prop(0x0C1A, "Other")], vec![]);
+    assert!(sender_properties(&other, &inv, &Limits::default()).is_err());
+    let limits = Limits {
+        max_input_bytes: 1,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        sender_properties(&bytes, &inv, &limits),
+        Err(EvidenceError::LimitExceeded { .. })
+    ));
+    for change in 0..3 {
+        let mut forged = inv.clone();
+        let loc = &mut forged.occurrences[0].locator;
+        match change {
+            0 => loc.offset += 1,
+            1 => loc.len += 1,
+            _ => loc.stream_path.push_str("_x"),
+        }
+        assert!(sender_properties(&bytes, &forged, &Limits::default()).is_err());
+    }
+    // Empty-group forged inventory still errors (whole-inventory verification).
+    let bytes = root_only(vec![fixed_entry(0x0039_0003, [0; 8])]);
+    let mut inv = inventory(&bytes, &Limits::default()).unwrap();
+    inv.occurrences[0].flags = 0xDEAD_BEEF;
+    assert!(sender_properties(&bytes, &inv, &Limits::default()).is_err());
+    // No partial success: one good + one malformed => error, not a partial struct.
+    let bytes = build_text_fixture(
+        vec![
+            prop(0x0C1A, "Good"),
+            Prop {
+                pid: 0x0042,
+                typ: 0x001F,
+                stream: utf16le(&['A' as u16]),
+            },
+        ],
+        vec![],
+    );
+    assert!(senders(&bytes).is_err());
+}
