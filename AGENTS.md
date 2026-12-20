@@ -38,10 +38,21 @@ the PR.
 7. A crate reports facts only: provenance, confidence and dropped-content
    notes. Wording, labels and policy (for example "unredacted" or
    "approximate") belong to the consuming app, never to this repo.
-8. No network access. A crate MUST NOT fetch, download or phone home at
-   build or run time; models and other data are supplied by the caller
-   as file paths or bytes. Never bundle models or real documents in Git.
-   Fixtures MUST be synthetic.
+8. No network access, except to loopback. A crate MUST NOT fetch,
+   download or phone home at build or run time; models and other data
+   are supplied by the caller as file paths or bytes. Never bundle
+   models or real documents in Git. Fixtures MUST be synthetic.
+   A crate MAY send requests to a local model endpoint on the same
+   machine. Such a crate MUST:
+   - accept only a literal loopback IP address (`127.0.0.0/8` or
+     `::1`), not a host name, and refuse any other address before
+     connecting;
+   - ignore proxy settings and refuse redirects;
+   - set finite connect and read timeouts;
+   - never put request or response content, or provider error text,
+     in logs or error messages.
+   Tests MUST use a local mock server, never a real model or a remote
+   host.
 9. Do not read GPL, LGPL or AGPL source. Dependencies whose licences are
    not on the allowlist MUST NOT be added; record every new dependency
    in `ATTRIBUTION.md` and `NOTICE` before merging it.
