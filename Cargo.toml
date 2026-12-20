@@ -24,6 +24,8 @@ image = { version = "=0.25.10", default-features = false }
 cfb = { version = "=0.17.0", default-features = false }
 # SHA-256 of the complete original bytes, for evidence locators.
 sha2 = { version = "=0.11.3", default-features = false }
+# UTC calendar conversion of FILETIME ticks only; `std` only, no clock.
+chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
 # Prototype source-type validation for xlsx-cells only. Pinned; see
 # crates/xlsx-cells/ATTRIBUTION.md.
 zip = { version = "=9.10.0", default-features = false, features = ["deflate"] }

@@ -10,3 +10,4 @@ description = "Experimental raw inventory of selected .msg (CFB) property stream
 [dependencies]
 cfb = { workspace = true }
 sha2 = { workspace = true }
+chrono = { workspace = true }

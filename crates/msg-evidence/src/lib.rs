@@ -6,13 +6,16 @@
 //! regenerates and compares the inventory, including its readability probes.
 //! `checked_stream_slice` separately reads a hash-bound stream slice. The crate
 //! reports raw facts only (paths, offsets, bytes, counts), except for the
-//! single strict `decode_ptyp_string` subset below. It decodes no dates, no
-//! timezones and makes no `.eml` parity claim.
+//! single strict `decode_ptyp_string` subset below. The optional FILETIME
+//! adapter converts raw ticks to UTC without choosing a timeline event.
+//! It makes no `.eml` parity claim.
 //!
-//! `message_text`, `recipient_properties` and `sender_properties` are the
-//! only field-semantic adapters: they map a fixed set of MS-OXPROPS property
-//! IDs to strict values, retaining each occurrence index for citation via the
-//! verified inventory. See their docs for scope and strict limitations.
+//! `message_text`, `recipient_properties`, `sender_properties`,
+//! `message_times`, `attachment_properties`,
+//! `resolve_by_value_attachment` and `resolve_by_value_attachments` are the only field-semantic adapters: they map a fixed set
+//! of MS-OXPROPS property IDs to strict values, retaining each occurrence
+//! index for citation via the verified inventory. See their docs for scope
+//! and strict limitations.
 //!
 //! Scope: property streams (`__properties_version1.0`) of the top-level
 //! message, recipient and attachment storages, plus a raw entry inventory.
@@ -30,6 +33,7 @@
 #![forbid(unsafe_code)]
 
 use cfb::CompoundFile;
+use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Seek, SeekFrom};
@@ -419,9 +423,9 @@ pub fn inventory(input: &[u8], limits: &Limits) -> Result<Inventory, EvidenceErr
             "missing root property stream".to_owned(),
         ));
     }
-    // Every direct-root recipient storage is a candidate even when it has
-    // no occurrences: a malformed name or a missing property stream is an
-    // error, never a silent omission.
+    // Every direct-root recipient/attachment storage is a candidate even
+    // when it has no occurrences: a malformed name or a missing property
+    // stream is an error, never a silent omission.
     let stream_paths: HashSet<&str> = entries
         .iter()
         .filter(|e| e.kind == EntryKind::Stream)
@@ -429,35 +433,46 @@ pub fn inventory(input: &[u8], limits: &Limits) -> Result<Inventory, EvidenceErr
         .collect();
     for entry in &entries {
         const RECIP_PREFIX: &str = "/__recip_version1.0_";
-        if entry.kind != EntryKind::Storage
-            || !entry
-                .path
-                .get(..RECIP_PREFIX.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(RECIP_PREFIX))
+        const ATTACH_PREFIX: &str = "/__attach_version1.0_";
+        let (prefix, kind) = if entry
+            .path
+            .get(..RECIP_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(RECIP_PREFIX))
         {
+            (RECIP_PREFIX, "recipient")
+        } else if entry
+            .path
+            .get(..ATTACH_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(ATTACH_PREFIX))
+        {
+            (ATTACH_PREFIX, "attachment")
+        } else {
+            continue;
+        };
+        if entry.kind != EntryKind::Storage {
             continue;
         }
         if entry.path.matches('/').count() != 1 {
-            continue; // nested storages are not direct-root recipients
+            continue; // nested storages are not direct-root recipients/attachments
         }
-        let Some(suffix) = entry.path.strip_prefix(RECIP_PREFIX) else {
-            return Err(EvidenceError::Malformed(
-                "unsupported recipient storage name casing".to_owned(),
-            ));
+        let Some(suffix) = entry.path.strip_prefix(prefix) else {
+            return Err(EvidenceError::Malformed(format!(
+                "unsupported {kind} storage name casing"
+            )));
         };
         if !(suffix.len() == 9
             && suffix.starts_with('#')
             && suffix[1..].bytes().all(|b| b.is_ascii_hexdigit()))
         {
             return Err(EvidenceError::Malformed(format!(
-                "malformed recipient storage name {:?}: expected /__recip_version1.0_#<8 hex>",
+                "malformed {kind} storage name {:?}: expected {prefix}#<8 hex>",
                 entry.path
             )));
         }
         let prop_path = format!("{}/{}", entry.path, PROP_STREAM);
         if !stream_paths.contains(prop_path.as_str()) {
             return Err(EvidenceError::Malformed(format!(
-                "recipient storage {} missing {PROP_STREAM} stream",
+                "{kind} storage {} missing {PROP_STREAM} stream",
                 entry.path
             )));
         }
@@ -1013,6 +1028,491 @@ pub fn sender_properties(
         *slot = Some(TextField {
             value: read_ptyp_string_stream(&mut comp, occ, limits)?,
             occurrence_index: idx,
+        });
+    }
+    Ok(out)
+}
+
+/// PidTagClientSubmitTime (MS-OXPROPS): client submission time, type PtypTime.
+pub const PID_TAG_CLIENT_SUBMIT_TIME: u16 = 0x0039;
+/// PidTagMessageDeliveryTime (MS-OXPROPS): message delivery time, type PtypTime.
+pub const PID_TAG_MESSAGE_DELIVERY_TIME: u16 = 0x0E06;
+
+/// Raw PtypTime FILETIME count of 100-nanosecond intervals since 1601-01-01,
+/// plus its exact `Inventory::occurrences` index. No calendar conversion, sentinel
+/// interpretation or authenticity claim is made; `0` and `u64::MAX` are
+/// preserved as raw counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawFileTime {
+    pub ticks: u64,
+    pub occurrence_index: usize,
+}
+
+/// Root-owner submission and delivery raw FILETIME tick counts, kept
+/// distinct. Each is `None` iff no root-owner occurrence with that ID exists
+/// in the verified inventory.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MessageTimes {
+    pub submission: Option<RawFileTime>,
+    pub delivery: Option<RawFileTime>,
+}
+
+/// Extract root-owner PidTagClientSubmitTime (`0x0039`) and
+/// PidTagMessageDeliveryTime (`0x0E06`) as raw little-endian `u64` FILETIME
+/// tick counts from their 8-byte `fixed_raw` values.
+///
+/// Strict scope: the entire inventory is verified against `input` under
+/// `limits` before anything is returned, including when neither field
+/// exists. Only occurrences with owner `"/"` count; child occurrences with
+/// the same IDs are ignored. A present root occurrence must be `PtypTime`
+/// (`0x0040`) with a `fixed_raw` value, otherwise it is an error, never
+/// `None`. No calendar conversion, timezone assumption, sentinel
+/// interpretation, timeline-date selection or authenticity assertion is
+/// made, and no `.eml` parity or qualification claim is made.
+pub fn message_times(
+    input: &[u8],
+    inv: &Inventory,
+    limits: &Limits,
+) -> Result<MessageTimes, EvidenceError> {
+    if inventory(input, limits)? != *inv {
+        return Err(EvidenceError::Malformed(
+            "supplied inventory does not regenerate from input".to_owned(),
+        ));
+    }
+    let mut out = MessageTimes::default();
+    for (idx, occ) in inv.occurrences.iter().enumerate() {
+        if occ.owner != "/" {
+            continue;
+        }
+        let slot = match occ.property_id {
+            PID_TAG_CLIENT_SUBMIT_TIME => &mut out.submission,
+            PID_TAG_MESSAGE_DELIVERY_TIME => &mut out.delivery,
+            _ => continue,
+        };
+        if occ.property_type != 0x0040 {
+            return Err(EvidenceError::Malformed(format!(
+                "time property {:04X}: type {:04X} is not PtypTime (0040)",
+                occ.property_id, occ.property_type
+            )));
+        }
+        let raw = occ.fixed_raw.ok_or_else(|| {
+            EvidenceError::Malformed(format!(
+                "time property {:04X}: missing fixed_raw value",
+                occ.property_id
+            ))
+        })?;
+        *slot = Some(RawFileTime {
+            ticks: u64::from_le_bytes(raw),
+            occurrence_index: idx,
+        });
+    }
+    Ok(out)
+}
+
+/// Why a raw FILETIME tick count has no UTC date/time here. Boundary values
+/// are conservatively unavailable; no authenticity is implied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileTimeError {
+    /// `0`: the FILETIME epoch itself; treated as unavailable, not a date.
+    Zero { occurrence_index: usize },
+    /// `u64::MAX`: treated as unavailable, not a date.
+    Max { occurrence_index: usize },
+    /// Tick count outside chrono's representable `DateTime<Utc>` range.
+    OutOfRange { occurrence_index: usize },
+}
+
+impl std::fmt::Display for FileTimeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Zero { .. } => write!(f, "FILETIME tick count 0 is unavailable"),
+            Self::Max { .. } => write!(f, "FILETIME tick count u64::MAX is unavailable"),
+            Self::OutOfRange { .. } => write!(f, "FILETIME tick count outside chrono range"),
+        }
+    }
+}
+impl std::error::Error for FileTimeError {}
+
+/// A converted FILETIME, retaining the exact source occurrence index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UtcFileTime {
+    pub utc: DateTime<Utc>,
+    pub occurrence_index: usize,
+}
+
+/// Submission and delivery UTC times, kept distinct. `None` iff the raw
+/// source occurrence was absent; a present occurrence carries its own
+/// conversion result, so one unavailable value does not hide the other.
+/// No timeline event is selected.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MessageTimesUtc {
+    pub submission: Option<Result<UtcFileTime, FileTimeError>>,
+    pub delivery: Option<Result<UtcFileTime, FileTimeError>>,
+}
+
+/// Convert raw FILETIME ticks to UTC. An occurrence index is evidence only
+/// when the input was obtained from a verified inventory. FILETIME counts 100ns
+/// intervals since 1601-01-01T00:00:00Z; the Unix epoch is 11,644,473,600s
+/// later. All arithmetic is checked; calendar conversion is delegated to
+/// chrono (`from_timestamp`), preserving exact 100ns precision as
+/// nanoseconds. No timezone guessing: the result is always `Utc`.
+pub fn filetime_to_utc(raw: &RawFileTime) -> Result<UtcFileTime, FileTimeError> {
+    if raw.ticks == 0 {
+        return Err(FileTimeError::Zero {
+            occurrence_index: raw.occurrence_index,
+        });
+    }
+    if raw.ticks == u64::MAX {
+        return Err(FileTimeError::Max {
+            occurrence_index: raw.occurrence_index,
+        });
+    }
+    let secs_since_1601 = raw.ticks / 10_000_000;
+    let nanos = (raw.ticks % 10_000_000 * 100) as u32;
+    let secs = i64::try_from(secs_since_1601)
+        .map_err(|_| FileTimeError::OutOfRange {
+            occurrence_index: raw.occurrence_index,
+        })?
+        .checked_sub(11_644_473_600)
+        .ok_or(FileTimeError::OutOfRange {
+            occurrence_index: raw.occurrence_index,
+        })?;
+    let utc = DateTime::from_timestamp(secs, nanos).ok_or(FileTimeError::OutOfRange {
+        occurrence_index: raw.occurrence_index,
+    })?;
+    Ok(UtcFileTime {
+        utc,
+        occurrence_index: raw.occurrence_index,
+    })
+}
+
+/// Convert [`message_times`] output to UTC, preserving distinct sources,
+/// occurrence indices and absence. Only raw extraction/verification
+/// failures are [`EvidenceError`]; each present field independently
+/// carries `Ok`/`Err(FileTimeError)`, never a guessed date.
+pub fn message_times_utc(
+    input: &[u8],
+    inv: &Inventory,
+    limits: &Limits,
+) -> Result<MessageTimesUtc, EvidenceError> {
+    let raw = message_times(input, inv, limits)?;
+    Ok(MessageTimesUtc {
+        submission: raw.submission.as_ref().map(filetime_to_utc),
+        delivery: raw.delivery.as_ref().map(filetime_to_utc),
+    })
+}
+
+/// PidTagAttachDataBinary (MS-OXPROPS): attachment data, type PtypBinary.
+pub const PID_TAG_ATTACH_DATA_BINARY: u16 = 0x3701;
+/// PidTagAttachFilename: type PtypString.
+pub const PID_TAG_ATTACH_FILENAME: u16 = 0x3704;
+/// PidTagAttachMethod: type PtypInteger32. 1 = by value; other values are raw only.
+pub const PID_TAG_ATTACH_METHOD: u16 = 0x3705;
+/// PidTagAttachLongFilename: type PtypString.
+pub const PID_TAG_ATTACH_LONG_FILENAME: u16 = 0x3707;
+/// PidTagAttachMimeTag: type PtypString.
+pub const PID_TAG_ATTACH_MIME_TAG: u16 = 0x370E;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentMethod {
+    pub value: u32,
+    pub occurrence_index: usize,
+}
+
+/// One direct-root attachment storage's raw occurrence metadata. Every such
+/// storage yields one entry, including zero-occurrence storages. No filename
+/// precedence, path access, conversion, or method interpretation is applied;
+/// unknown method values are retained raw.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AttachmentProperties {
+    pub storage_path: String,
+    pub method: Option<AttachmentMethod>,
+    pub filename: Option<TextField>,
+    pub long_filename: Option<TextField>,
+    pub mime_tag: Option<TextField>,
+    pub data_occurrence_index: Option<usize>,
+}
+
+fn validate_binary_data_occ(occ: &Occurrence) -> Result<(), EvidenceError> {
+    if occ.property_type != 0x0102 {
+        return Err(EvidenceError::Malformed(format!(
+            "PidTagAttachDataBinary in {}: type {:04X} is not PtypBinary (0102)",
+            occ.owner, occ.property_type
+        )));
+    }
+    let (Some(declared), Some(stream_len)) = (occ.declared_size, occ.stream_len) else {
+        return Err(EvidenceError::Malformed(format!(
+            "PidTagAttachDataBinary in {}: missing declared_size or stream_len",
+            occ.owner
+        )));
+    };
+    // MS-OXMSG 2.4.2.2: Size equals the stream length for PtypBinary.
+    if declared as u64 != stream_len {
+        return Err(EvidenceError::Malformed(format!(
+            "PidTagAttachDataBinary in {}: declared_size {declared} != stream_len {stream_len}",
+            occ.owner
+        )));
+    }
+    if occ.locator.offset != 0 || occ.locator.len != stream_len {
+        return Err(EvidenceError::Malformed(format!(
+            "PidTagAttachDataBinary in {}: locator does not represent the full stream",
+            occ.owner
+        )));
+    }
+    Ok(())
+}
+
+/// Extract raw metadata for every direct-root attachment storage
+/// (`/__attach_version1.0_#<8 hex>`), in inventory entry order. Verifies the
+/// entire inventory first, even with no attachments. Absent fields are `None`;
+/// present wrong-type or malformed values are errors. Root/recipient fields
+/// are ignored. `data_occurrence_index` is exposed only after validating the
+/// binary size/locator above.
+pub fn attachment_properties(
+    input: &[u8],
+    inv: &Inventory,
+    limits: &Limits,
+) -> Result<Vec<AttachmentProperties>, EvidenceError> {
+    if inventory(input, limits)? != *inv {
+        return Err(EvidenceError::Malformed(
+            "supplied inventory does not regenerate from input".to_owned(),
+        ));
+    }
+    let mut comp = CompoundFile::open_strict(Cursor::new(input)).map_err(io_err)?;
+    let mut by_owner: HashMap<&str, Vec<(usize, &Occurrence)>> = HashMap::new();
+    for (idx, occ) in inv.occurrences.iter().enumerate() {
+        by_owner
+            .entry(occ.owner.as_str())
+            .or_default()
+            .push((idx, occ));
+    }
+    let mut out = Vec::new();
+    for entry in &inv.entries {
+        if entry.kind != EntryKind::Storage
+            || !entry.path.starts_with("/__attach_version1.0_")
+            || entry.path.matches('/').count() != 1
+        {
+            continue;
+        }
+        let mut att = AttachmentProperties {
+            storage_path: entry.path.clone(),
+            ..Default::default()
+        };
+        for &(idx, occ) in by_owner.get(entry.path.as_str()).into_iter().flatten() {
+            match occ.property_id {
+                PID_TAG_ATTACH_METHOD => {
+                    if occ.property_type != 0x0003 {
+                        return Err(EvidenceError::Malformed(format!(
+                            "PidTagAttachMethod in {}: type {:04X} is not PtypInteger32 (0003)",
+                            entry.path, occ.property_type
+                        )));
+                    }
+                    let raw = occ.fixed_raw.ok_or_else(|| {
+                        EvidenceError::Malformed(format!(
+                            "PidTagAttachMethod in {}: missing inline value",
+                            entry.path
+                        ))
+                    })?;
+                    att.method = Some(AttachmentMethod {
+                        value: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                        occurrence_index: idx,
+                    });
+                }
+                PID_TAG_ATTACH_DATA_BINARY => {
+                    validate_binary_data_occ(occ)?;
+                    att.data_occurrence_index = Some(idx);
+                }
+                PID_TAG_ATTACH_FILENAME
+                | PID_TAG_ATTACH_LONG_FILENAME
+                | PID_TAG_ATTACH_MIME_TAG => {
+                    let field = TextField {
+                        value: read_ptyp_string_stream(&mut comp, occ, limits)?,
+                        occurrence_index: idx,
+                    };
+                    match occ.property_id {
+                        PID_TAG_ATTACH_FILENAME => att.filename = Some(field),
+                        PID_TAG_ATTACH_LONG_FILENAME => att.long_filename = Some(field),
+                        _ => att.mime_tag = Some(field),
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(att);
+    }
+    Ok(out)
+}
+
+/// Resolve by-value attachment bytes for one direct-root attachment storage.
+/// Revalidates the inventory against `input`; returns bytes only when the
+/// method is exactly 1 and a validated data occurrence is present. Other
+/// methods (references, embedded, storage, unknown) and missing data are
+/// errors. Paths/references are never followed.
+pub fn resolve_by_value_attachment(
+    input: &[u8],
+    inv: &Inventory,
+    storage_path: &str,
+    limits: &Limits,
+) -> Result<Vec<u8>, EvidenceError> {
+    if inventory(input, limits)? != *inv {
+        return Err(EvidenceError::Malformed(
+            "supplied inventory does not regenerate from input".to_owned(),
+        ));
+    }
+    if !inv
+        .entries
+        .iter()
+        .any(|e| e.kind == EntryKind::Storage && e.path == storage_path)
+        || !storage_path.starts_with("/__attach_version1.0_")
+        || storage_path.matches('/').count() != 1
+    {
+        return Err(EvidenceError::Malformed(format!(
+            "not a direct-root attachment storage: {storage_path}"
+        )));
+    }
+    let mut method: Option<u32> = None;
+    let mut data: Option<&Occurrence> = None;
+    for occ in &inv.occurrences {
+        if occ.owner != storage_path {
+            continue;
+        }
+        match occ.property_id {
+            PID_TAG_ATTACH_METHOD => {
+                if occ.property_type != 0x0003 {
+                    return Err(EvidenceError::Malformed(
+                        "PidTagAttachMethod is not PtypInteger32 (0003)".to_owned(),
+                    ));
+                }
+                let raw = occ.fixed_raw.ok_or_else(|| {
+                    EvidenceError::Malformed("PidTagAttachMethod: missing inline value".to_owned())
+                })?;
+                method = Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]));
+            }
+            PID_TAG_ATTACH_DATA_BINARY => {
+                validate_binary_data_occ(occ)?;
+                data = Some(occ);
+            }
+            _ => {}
+        }
+    }
+    if method != Some(1) {
+        return Err(EvidenceError::Malformed(format!(
+            "attachment {storage_path}: method is not by-value (1): {method:?}"
+        )));
+    }
+    let occ = data.ok_or_else(|| {
+        EvidenceError::Malformed(format!("attachment {storage_path}: no data property"))
+    })?;
+    checked_stream_slice(
+        input,
+        &inv.file_sha256,
+        limits,
+        &occ.locator.stream_path,
+        occ.locator.offset,
+        occ.locator.len,
+    )
+}
+
+/// Outcome for one attachment storage in `resolve_by_value_attachments`.
+/// Content is returned only for `ByValue`. Inventory validation probes
+/// referenced streams; paths and references are never followed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentBatchStatus {
+    /// Method is exactly 1 and validated data was present; bytes are the
+    /// complete verified data stream (possibly empty).
+    ByValue { data: Vec<u8> },
+    /// No `PidTagAttachMethod` occurrence for this storage.
+    MissingMethod,
+    /// Method present but not exactly 1; raw value retained.
+    UnsupportedMethod { method: u32 },
+    /// Method is exactly 1 but no `PidTagAttachDataBinary` occurrence.
+    MissingData,
+}
+
+/// One ordered batch result: the `attachment_properties` metadata for a
+/// storage plus its resolution status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentResolution {
+    pub properties: AttachmentProperties,
+    pub status: AttachmentBatchStatus,
+}
+
+/// Resolve every direct-root attachment storage in one pass, in
+/// `attachment_properties` order, one result per storage (duplicates kept
+/// as separate occurrences). Reuses `attachment_properties(input, inv,
+/// limits)`, which verifies the entire inventory and validates metadata;
+/// any invalid property type/size, invalid inventory, tampering, invalid
+/// input/limits or stream failure is an error with no partial success.
+/// Then opens a single `CompoundFile` on the same immutable `input` and
+/// reads each selected verified full data stream once via `read_stream`.
+/// Each data occurrence's index, owner, type, size and locator are checked
+/// against the verified inventory before reading. After verification,
+/// content is read for output only when method is 1 and data exists; missing/unsupported methods
+/// and missing data are statuses with no returned data, and missing data is
+/// never conflated with empty bytes. Validation can still reject malformed
+/// properties or streams belonging to an unsupported method. Each stream is bounded by
+/// `max_stream_bytes`; cumulative selected bytes by `max_referenced_bytes`.
+pub fn resolve_by_value_attachments(
+    input: &[u8],
+    inv: &Inventory,
+    limits: &Limits,
+) -> Result<Vec<AttachmentResolution>, EvidenceError> {
+    let props = attachment_properties(input, inv, limits)?;
+    let mut comp = CompoundFile::open_strict(Cursor::new(input)).map_err(io_err)?;
+    let mut cumulative: u64 = 0;
+    let mut out = Vec::with_capacity(props.len());
+    for att in props {
+        let status = match att.method.as_ref() {
+            None => AttachmentBatchStatus::MissingMethod,
+            Some(m) if m.value != 1 => AttachmentBatchStatus::UnsupportedMethod { method: m.value },
+            Some(_) => {
+                let Some(idx) = att.data_occurrence_index else {
+                    out.push(AttachmentResolution {
+                        properties: att,
+                        status: AttachmentBatchStatus::MissingData,
+                    });
+                    continue;
+                };
+                let occ = inv.occurrences.get(idx).ok_or_else(|| {
+                    EvidenceError::Malformed(format!(
+                        "attachment {}: data occurrence index {idx} out of range",
+                        att.storage_path
+                    ))
+                })?;
+                if occ.owner != att.storage_path || occ.property_id != PID_TAG_ATTACH_DATA_BINARY {
+                    return Err(EvidenceError::Malformed(format!(
+                        "attachment {}: data occurrence {idx} owner/id mismatch",
+                        att.storage_path
+                    )));
+                }
+                validate_binary_data_occ(occ)?;
+                cumulative = cumulative.checked_add(occ.locator.len).ok_or_else(|| {
+                    EvidenceError::LimitExceeded {
+                        what: "cumulative selected attachment bytes overflow".to_owned(),
+                    }
+                })?;
+                if cumulative > limits.max_referenced_bytes as u64 {
+                    return Err(EvidenceError::LimitExceeded {
+                        what: format!(
+                            "cumulative selected attachment bytes {cumulative} exceed max_referenced_bytes {}",
+                            limits.max_referenced_bytes
+                        ),
+                    });
+                }
+                let data = read_stream(&mut comp, &occ.locator.stream_path, limits)?;
+                if data.len() as u64 != occ.locator.len {
+                    return Err(EvidenceError::Malformed(format!(
+                        "attachment {}: read {} bytes but locator len is {}",
+                        att.storage_path,
+                        data.len(),
+                        occ.locator.len
+                    )));
+                }
+                AttachmentBatchStatus::ByValue { data }
+            }
+        };
+        out.push(AttachmentResolution {
+            properties: att,
+            status,
         });
     }
     Ok(out)

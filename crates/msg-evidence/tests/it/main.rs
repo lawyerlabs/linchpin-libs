@@ -1027,6 +1027,316 @@ fn recipients_forged_inventory_errors() {
     }
 }
 
+// --- message_times ---
+use msg_evidence::{MessageTimes, message_times};
+fn time_entry(pid: u16, ticks: u64) -> Vec<u8> {
+    fixed_entry((pid as u32) << 16 | 0x0040, ticks.to_le_bytes())
+}
+fn times_of(bytes: &[u8]) -> Result<MessageTimes, EvidenceError> {
+    let inv = inventory(bytes, &Limits::default()).expect("inventory should succeed");
+    message_times(bytes, &inv, &Limits::default())
+}
+fn build_time_fixture(root: Vec<Vec<u8>>, child: Option<Vec<Vec<u8>>>) -> Vec<u8> {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    let mut props = vec![0u8; 32];
+    for e in &root {
+        props.extend_from_slice(e);
+    }
+    put(&mut comp, "/__properties_version1.0", &props);
+    if let Some(child) = child {
+        comp.create_storage("/__recip_version1.0_#00000000")
+            .unwrap();
+        let mut cp = vec![0u8; 8];
+        for e in &child {
+            cp.extend_from_slice(e);
+        }
+        put(
+            &mut comp,
+            "/__recip_version1.0_#00000000/__properties_version1.0",
+            &cp,
+        );
+    }
+    comp.into_inner().into_inner()
+}
+#[test]
+fn message_times_distinct_equal_and_extremes_raw() {
+    let bytes = build_time_fixture(
+        vec![
+            time_entry(0x0039, 1_234_567_890),
+            time_entry(0x0E06, 9_876_543_210),
+        ],
+        None,
+    );
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let out = message_times(&bytes, &inv, &Limits::default()).unwrap();
+    assert_eq!(out.submission.as_ref().unwrap().ticks, 1_234_567_890);
+    assert_eq!(out.delivery.as_ref().unwrap().ticks, 9_876_543_210);
+    assert_ne!(
+        out.submission.as_ref().unwrap().occurrence_index,
+        out.delivery.as_ref().unwrap().occurrence_index
+    );
+    for (id, field) in [(0x0039, &out.submission), (0x0E06, &out.delivery)] {
+        let field = field.as_ref().unwrap();
+        let o = &inv.occurrences[field.occurrence_index];
+        assert_eq!(
+            (o.owner.as_str(), o.property_id, o.property_type),
+            ("/", id, 0x0040)
+        );
+        let bytes =
+            resolve_occurrence(&bytes, &inv, field.occurrence_index, &Limits::default()).unwrap();
+        assert_eq!(u64::from_le_bytes(bytes.try_into().unwrap()), field.ticks);
+    }
+    // Equal values remain distinct occurrences.
+    let out = times_of(&build_time_fixture(
+        vec![time_entry(0x0039, 42), time_entry(0x0E06, 42)],
+        None,
+    ))
+    .unwrap();
+    assert_eq!(out.submission.as_ref().unwrap().ticks, 42);
+    assert_eq!(out.delivery.as_ref().unwrap().ticks, 42);
+    assert_ne!(
+        out.submission.as_ref().unwrap().occurrence_index,
+        out.delivery.as_ref().unwrap().occurrence_index
+    );
+    // 0 and u64::MAX preserved raw, no sentinel interpretation.
+    let out = times_of(&build_time_fixture(
+        vec![time_entry(0x0039, 0), time_entry(0x0E06, u64::MAX)],
+        None,
+    ))
+    .unwrap();
+    assert_eq!(out.submission.as_ref().unwrap().ticks, 0);
+    assert_eq!(out.delivery.as_ref().unwrap().ticks, u64::MAX);
+    // Independently absent.
+    let out = times_of(&build_time_fixture(vec![time_entry(0x0E06, 7)], None)).unwrap();
+    assert!(out.submission.is_none() && out.delivery.as_ref().unwrap().ticks == 7);
+}
+#[test]
+fn message_times_missing_and_child_only_ignored() {
+    assert_eq!(
+        times_of(&build_time_fixture(vec![], None)).unwrap(),
+        MessageTimes::default()
+    );
+    // Child occurrences (even wrong-type) ignored; root-only result.
+    let out = times_of(&build_time_fixture(
+        vec![time_entry(0x0039, 5)],
+        Some(vec![
+            fixed_entry(0x0039_0003, [0; 8]),
+            time_entry(0x0E06, 999),
+        ]),
+    ))
+    .unwrap();
+    assert_eq!(out.submission.as_ref().unwrap().ticks, 5);
+    assert!(out.delivery.is_none());
+    assert_eq!(
+        times_of(&build_time_fixture(
+            vec![],
+            Some(vec![time_entry(0x0039, 1), time_entry(0x0E06, 2)])
+        ))
+        .unwrap(),
+        MessageTimes::default()
+    );
+    let attachment = build_storages(vec![(
+        "/__attach_version1.0_#00000000",
+        vec![RE {
+            pid: 0x0039,
+            typ: 0x0040,
+            fixed: Some(3u64.to_le_bytes()),
+            stream: None,
+        }],
+    )]);
+    assert_eq!(times_of(&attachment).unwrap(), MessageTimes::default());
+}
+#[test]
+fn message_times_wrong_type_error_but_inventory_ok() {
+    for bad in [
+        fixed_entry(0x0039_0003, [0; 8]),
+        fixed_entry(0x0039_0005, [0; 8]),
+        fixed_entry(0x0E06_0006, [0; 8]),
+        fixed_entry(0x0E06_000B, [0; 8]),
+    ] {
+        let bytes = build_time_fixture(vec![bad], None);
+        assert!(inventory(&bytes, &Limits::default()).is_ok());
+        assert!(times_of(&bytes).is_err());
+    }
+    let stream_backed = build_text_fixture(vec![prop(0x0039, "not a time")], vec![]);
+    assert!(inventory(&stream_backed, &Limits::default()).is_ok());
+    assert!(times_of(&stream_backed).is_err());
+    // One good + one wrong type: error, no partial success.
+    let bytes = build_time_fixture(
+        vec![time_entry(0x0039, 1), fixed_entry(0x0E06_0003, [0; 8])],
+        None,
+    );
+    assert!(times_of(&bytes).is_err());
+}
+#[test]
+fn message_times_forged_stale_locator_and_limits() {
+    let bytes = build_time_fixture(vec![time_entry(0x0039, 11), time_entry(0x0E06, 22)], None);
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    for change in 0..4 {
+        let mut forged = inv.clone();
+        match change {
+            0 => forged.occurrences[0].flags = 0xDEAD_BEEF,
+            1 => forged.occurrences[0].locator.offset += 1,
+            2 => forged.occurrences[0].locator.len += 1,
+            _ => forged.occurrences[0].locator.stream_path.push_str("_x"),
+        }
+        assert!(message_times(&bytes, &forged, &Limits::default()).is_err());
+    }
+    let other = build_time_fixture(vec![time_entry(0x0039, 99)], None);
+    assert!(message_times(&other, &inv, &Limits::default()).is_err());
+    let limits = Limits {
+        max_input_bytes: 1,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        message_times(&bytes, &inv, &limits),
+        Err(EvidenceError::LimitExceeded { .. })
+    ));
+    // Empty result still verifies whole inventory.
+    let bytes = build_time_fixture(vec![], None);
+    let mut inv = inventory(&bytes, &Limits::default()).unwrap();
+    inv.entries.clear();
+    assert!(message_times(&bytes, &inv, &Limits::default()).is_err());
+    assert_eq!(times_of(&bytes).unwrap(), MessageTimes::default());
+}
+
+// --- filetime_to_utc / message_times_utc ---
+use msg_evidence::{FileTimeError, RawFileTime, filetime_to_utc, message_times_utc};
+const EPOCH_TICKS: u64 = 116_444_736_000_000_000; // 1970-01-01T00:00:00Z
+#[test]
+fn filetime_to_utc_epoch_both_sides_and_subsecond() {
+    let at = |ticks: u64, idx: usize| {
+        filetime_to_utc(&RawFileTime {
+            ticks,
+            occurrence_index: idx,
+        })
+        .unwrap()
+    };
+    assert_eq!(at(EPOCH_TICKS, 3).utc.timestamp(), 0);
+    assert_eq!(at(EPOCH_TICKS, 3).utc.timestamp_subsec_nanos(), 0);
+    assert_eq!(at(EPOCH_TICKS, 3).occurrence_index, 3);
+    assert_eq!(at(EPOCH_TICKS - 10_000_000, 0).utc.timestamp(), -1); // 1969-12-31T23:59:59Z
+    assert_eq!(at(EPOCH_TICKS - 1, 0).utc.timestamp(), -1);
+    assert_eq!(
+        at(EPOCH_TICKS - 1, 0).utc.timestamp_subsec_nanos(),
+        999_999_900
+    );
+    assert_eq!(at(EPOCH_TICKS + 1, 1).utc.timestamp_subsec_nanos(), 100); // exact 100ns
+    assert_eq!(
+        at(EPOCH_TICKS + 9_999_999, 2).utc.timestamp_subsec_nanos(),
+        999_999_900
+    );
+    assert_eq!(at(EPOCH_TICKS + 10_000_000, 4).utc.timestamp(), 1);
+}
+#[test]
+fn filetime_to_utc_sentinels_and_out_of_range() {
+    assert_eq!(
+        filetime_to_utc(&RawFileTime {
+            ticks: 0,
+            occurrence_index: 0
+        }),
+        Err(FileTimeError::Zero {
+            occurrence_index: 0
+        })
+    );
+    assert_eq!(
+        filetime_to_utc(&RawFileTime {
+            ticks: u64::MAX,
+            occurrence_index: 0
+        }),
+        Err(FileTimeError::Max {
+            occurrence_index: 0
+        })
+    );
+    // u64::MAX-1 is representable in chrono: assert Ok, not OutOfRange.
+    let near_max = filetime_to_utc(&RawFileTime {
+        ticks: u64::MAX - 1,
+        occurrence_index: 7,
+    })
+    .unwrap();
+    assert_eq!(near_max.occurrence_index, 7);
+    assert!(near_max.utc.timestamp() > 0);
+    // No other u64 tick is OutOfRange: max u64 ticks map to ~1.84e12s,
+    // below chrono's maximum timestamp, so OutOfRange is defensive only.
+    assert_eq!(
+        filetime_to_utc(&RawFileTime {
+            ticks: 1,
+            occurrence_index: 0
+        })
+        .unwrap()
+        .utc
+        .timestamp(),
+        -11_644_473_600
+    );
+}
+#[test]
+fn message_times_utc_preserves_sources_indices_and_absence() {
+    let bytes = build_time_fixture(
+        vec![
+            time_entry(0x0039, EPOCH_TICKS - 10_000_000),
+            time_entry(0x0E06, EPOCH_TICKS + 1),
+        ],
+        None,
+    );
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let out = message_times_utc(&bytes, &inv, &Limits::default()).unwrap();
+    let sub = out.submission.as_ref().unwrap().as_ref().unwrap();
+    let del = out.delivery.as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(sub.utc.timestamp(), -1);
+    assert_eq!(del.utc.timestamp_subsec_nanos(), 100);
+    assert_ne!(sub.occurrence_index, del.occurrence_index);
+    // Absence is None; present is Some(Ok).
+    let bytes = build_time_fixture(vec![time_entry(0x0E06, EPOCH_TICKS)], None);
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let out = message_times_utc(&bytes, &inv, &Limits::default()).unwrap();
+    assert!(out.submission.is_none());
+    assert!(matches!(out.delivery, Some(Ok(_))));
+    // One sentinel does not hide the other field; raw extractor unchanged.
+    let bytes = build_time_fixture(
+        vec![time_entry(0x0E06, EPOCH_TICKS), time_entry(0x0039, 0)],
+        None,
+    );
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let out = message_times_utc(&bytes, &inv, &Limits::default()).unwrap();
+    let source_index = message_times(&bytes, &inv, &Limits::default())
+        .unwrap()
+        .submission
+        .unwrap()
+        .occurrence_index;
+    assert!(source_index > 0);
+    assert_eq!(
+        out.submission,
+        Some(Err(FileTimeError::Zero {
+            occurrence_index: source_index
+        }))
+    );
+    assert_eq!(
+        out.delivery
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .utc
+            .timestamp(),
+        0
+    );
+    assert_eq!(
+        message_times(&bytes, &inv, &Limits::default())
+            .unwrap()
+            .submission
+            .unwrap()
+            .ticks,
+        0
+    );
+    // Forged inventory remains an EvidenceError, not a per-field error.
+    let mut forged = inv.clone();
+    forged.occurrences[0].locator.offset += 1;
+    assert!(matches!(
+        message_times_utc(&bytes, &forged, &Limits::default()),
+        Err(EvidenceError::Malformed(_))
+    ));
+}
+
 // --- sender_properties ---
 use msg_evidence::{SenderProperties, sender_properties};
 fn senders(bytes: &[u8]) -> Result<SenderProperties, EvidenceError> {
@@ -1237,4 +1547,510 @@ fn sender_forged_stale_and_locator_tampering_no_partial_success() {
         vec![],
     );
     assert!(senders(&bytes).is_err());
+}
+
+// --- attachment_properties / resolve_by_value_attachment ---
+use msg_evidence::{
+    AttachmentBatchStatus, AttachmentProperties, AttachmentResolution, attachment_properties,
+    resolve_by_value_attachment, resolve_by_value_attachments,
+};
+fn att_int(pid: u16, v: u32) -> Vec<u8> {
+    let mut f = [0u8; 8];
+    f[..4].copy_from_slice(&v.to_le_bytes());
+    fixed_entry((pid as u32) << 16 | 0x0003, f)
+}
+fn att_str(pid: u16, text: &str) -> (Vec<u8>, Vec<u8>) {
+    let s = utf16_stream(text);
+    (
+        var_entry((pid as u32) << 16 | 0x001F, s.len() as u32 + 2),
+        s,
+    )
+}
+fn att_bin(pid: u16, data: &[u8], declared: Option<u32>) -> (Vec<u8>, Vec<u8>) {
+    (
+        var_entry(
+            (pid as u32) << 16 | 0x0102,
+            declared.unwrap_or(data.len() as u32),
+        ),
+        data.to_vec(),
+    )
+}
+// One storage: entries are (entry_bytes, optional stream bytes). Stream path derived from tag.
+type AttachProps = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+fn build_attach(children: Vec<(&str, AttachProps)>) -> Vec<u8> {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    put(&mut comp, "/__properties_version1.0", &[0u8; 32]);
+    for (storage, props) in &children {
+        comp.create_storage(storage).unwrap();
+        let mut cp = vec![0u8; 8];
+        for (e, _) in props {
+            cp.extend_from_slice(e);
+        }
+        put(
+            &mut comp,
+            &format!("{storage}/__properties_version1.0"),
+            &cp,
+        );
+        for (e, stream) in props {
+            if let Some(s) = stream {
+                let tag = u32::from_le_bytes(e[..4].try_into().unwrap());
+                put(&mut comp, &format!("{storage}/__substg1.0_{tag:08X}"), s);
+            }
+        }
+    }
+    comp.into_inner().into_inner()
+}
+fn att_entry(e: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
+    (e, None)
+}
+fn att_stream(e: Vec<u8>, s: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
+    (e, Some(s))
+}
+fn atts(bytes: &[u8]) -> Result<Vec<AttachmentProperties>, EvidenceError> {
+    let inv = inventory(bytes, &Limits::default()).expect("inventory should succeed");
+    attachment_properties(bytes, &inv, &Limits::default())
+}
+fn resolve(bytes: &[u8], path: &str) -> Result<Vec<u8>, EvidenceError> {
+    let inv = inventory(bytes, &Limits::default()).expect("inventory should succeed");
+    resolve_by_value_attachment(bytes, &inv, path, &Limits::default())
+}
+const A0: &str = "/__attach_version1.0_#00000000";
+const A1: &str = "/__attach_version1.0_#00000001";
+#[test]
+fn attachments_duplicates_zero_and_method1_bytes() {
+    let (f0, s0) = att_str(0x3704, "same.txt");
+    let (l0, ls0) = att_str(0x3707, "same long.txt");
+    let (m0, ms0) = att_str(0x370E, "text/plain");
+    let (d0, ds0) = att_bin(0x3701, b"hello", None);
+    let (f1, s1) = att_str(0x3704, "same.txt");
+    let (d1, ds1) = att_bin(0x3701, b"hello", None);
+    let bytes = build_attach(vec![
+        (
+            A0,
+            vec![
+                att_entry(att_int(0x3705, 1)),
+                att_stream(f0, s0),
+                att_stream(l0, ls0),
+                att_stream(m0, ms0),
+                att_stream(d0, ds0),
+            ],
+        ),
+        (
+            A1,
+            vec![
+                att_entry(att_int(0x3705, 1)),
+                att_stream(f1, s1),
+                att_stream(d1, ds1),
+            ],
+        ),
+        ("/__attach_version1.0_#00000002", vec![]),
+    ]);
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let out = attachment_properties(&bytes, &inv, &Limits::default()).unwrap();
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[0].method.as_ref().unwrap().value, 1);
+    assert_eq!(out[0].filename.as_ref().unwrap().value, "same.txt");
+    assert_eq!(
+        out[0].long_filename.as_ref().unwrap().value,
+        "same long.txt"
+    );
+    assert_eq!(out[0].mime_tag.as_ref().unwrap().value, "text/plain");
+    assert_ne!(
+        out[0].filename.as_ref().unwrap().occurrence_index,
+        out[1].filename.as_ref().unwrap().occurrence_index
+    );
+    assert_ne!(out[0].data_occurrence_index, out[1].data_occurrence_index);
+    for attachment in &out {
+        for (id, field) in [
+            (0x3704, &attachment.filename),
+            (0x3707, &attachment.long_filename),
+            (0x370E, &attachment.mime_tag),
+        ] {
+            if let Some(field) = field {
+                let occurrence = &inv.occurrences[field.occurrence_index];
+                assert_eq!(
+                    (occurrence.owner.as_str(), occurrence.property_id),
+                    (attachment.storage_path.as_str(), id)
+                );
+                assert_eq!(
+                    decode_ptyp_string(&bytes, &inv, field.occurrence_index, &Limits::default())
+                        .unwrap(),
+                    field.value
+                );
+            }
+        }
+        if let Some(index) = attachment.data_occurrence_index {
+            let occurrence = &inv.occurrences[index];
+            assert_eq!(
+                (occurrence.owner.as_str(), occurrence.property_id),
+                (attachment.storage_path.as_str(), 0x3701)
+            );
+        }
+    }
+    assert!(out[1].long_filename.is_none() && out[1].mime_tag.is_none());
+    assert_eq!(
+        out[2],
+        AttachmentProperties {
+            storage_path: "/__attach_version1.0_#00000002".into(),
+            ..Default::default()
+        }
+    );
+    assert_eq!(resolve(&bytes, A0).unwrap(), b"hello");
+    assert_eq!(resolve(&bytes, A1).unwrap(), b"hello");
+}
+#[test]
+fn attachments_non_by_value_and_missing_data_reject_resolution() {
+    for method in [0u32, 2, 3, 4, 5, 6, 7, 99, u32::MAX] {
+        let (d, ds) = att_bin(0x3701, b"x", None);
+        let bytes = build_attach(vec![(
+            A0,
+            vec![att_entry(att_int(0x3705, method)), att_stream(d, ds)],
+        )]);
+        // Metadata retains raw method and data index; resolution rejects.
+        let out = atts(&bytes).unwrap();
+        assert_eq!(out[0].method.as_ref().unwrap().value, method);
+        assert!(out[0].data_occurrence_index.is_some());
+        assert!(resolve(&bytes, A0).is_err(), "method {method}");
+    }
+    // Method 1 but no data.
+    let bytes = build_attach(vec![(A0, vec![att_entry(att_int(0x3705, 1))])]);
+    assert!(atts(&bytes).unwrap()[0].data_occurrence_index.is_none());
+    assert!(resolve(&bytes, A0).is_err());
+    // No method.
+    let (d, ds) = att_bin(0x3701, b"x", None);
+    let bytes = build_attach(vec![(A0, vec![att_stream(d, ds)])]);
+    assert!(resolve(&bytes, A0).is_err());
+    // Unknown path / root / recipient paths.
+    assert!(resolve(&bytes, "/").is_err());
+    assert!(resolve(&bytes, "/__recip_version1.0_#00000000").is_err());
+    assert!(resolve(&bytes, "/nope").is_err());
+}
+#[test]
+fn attachments_wrong_types_sizes_and_malformed_names() {
+    // Wrong data type (001F) and wrong declared size.
+    let (d, ds) = att_str(0x3701, "not binary");
+    let bytes = build_attach(vec![(A0, vec![att_stream(d, ds)])]);
+    assert!(inventory(&bytes, &Limits::default()).is_ok());
+    assert!(atts(&bytes).is_err());
+    let (d, ds) = att_bin(0x3701, b"abc", Some(2));
+    let bytes = build_attach(vec![(A0, vec![att_stream(d, ds)])]);
+    assert!(inventory(&bytes, &Limits::default()).is_ok());
+    assert!(atts(&bytes).is_err());
+    assert!(resolve(&bytes, A0).is_err());
+    let (good, good_bytes) = att_bin(0x3701, b"good", None);
+    let (bad, bad_bytes) = att_bin(0x3701, b"bad", Some(2));
+    let mixed = build_attach(vec![
+        (A0, vec![att_stream(good, good_bytes)]),
+        (A1, vec![att_stream(bad, bad_bytes)]),
+    ]);
+    assert!(inventory(&mixed, &Limits::default()).is_ok());
+    assert!(atts(&mixed).is_err());
+    // Wrong method type and String8 filename.
+    let bytes = build_attach(vec![(
+        A0,
+        vec![att_stream(var_entry(0x3705_001F, 6), utf16_stream("1"))],
+    )]);
+    assert!(inventory(&bytes, &Limits::default()).is_ok());
+    assert!(atts(&bytes).is_err());
+    let bytes = build_attach(vec![(
+        A0,
+        vec![att_stream(var_entry(0x3704_001E, 3), b"x\0".to_vec())],
+    )]);
+    assert!(inventory(&bytes, &Limits::default()).is_ok());
+    assert!(atts(&bytes).is_err());
+    // Malformed filename (no final NUL).
+    let bytes = build_attach(vec![(
+        A0,
+        vec![att_stream(
+            var_entry(0x3704_001F, 4),
+            utf16le(&['A' as u16]),
+        )],
+    )]);
+    assert!(atts(&bytes).is_err());
+    // Root/recipient same IDs ignored by attachment_properties.
+    let root = root_only(vec![att_int(0x3705, 1)]);
+    assert!(atts(&root).unwrap().is_empty());
+    let bytes = build_attach(vec![(
+        "/__recip_version1.0_#00000000",
+        vec![att_entry(att_int(0x3705, 1))],
+    )]);
+    assert!(atts(&bytes).unwrap().is_empty());
+}
+#[test]
+fn attachments_missing_stream_and_malformed_name_are_inventory_errors() {
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    put(&mut comp, "/__properties_version1.0", &[0u8; 32]);
+    comp.create_storage(A0).unwrap();
+    assert!(inventory(&comp.into_inner().into_inner(), &Limits::default()).is_err());
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    put(&mut comp, "/__properties_version1.0", &[0u8; 32]);
+    comp.create_storage("/__attach_version1.0_bad").unwrap();
+    assert!(inventory(&comp.into_inner().into_inner(), &Limits::default()).is_err());
+    let mut comp = CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    put(&mut comp, "/__properties_version1.0", &[0u8; 32]);
+    comp.create_storage("/__ATTACH_version1.0_#00000000")
+        .unwrap();
+    put(
+        &mut comp,
+        "/__ATTACH_version1.0_#00000000/__properties_version1.0",
+        &[0u8; 8],
+    );
+    assert!(inventory(&comp.into_inner().into_inner(), &Limits::default()).is_err());
+    let duplicate = build_attach(vec![(
+        A0,
+        vec![att_entry(att_int(0x3705, 1)), att_entry(att_int(0x3705, 2))],
+    )]);
+    assert!(inventory(&duplicate, &Limits::default()).is_err());
+    let (missing, _) = att_bin(0x3701, b"missing", None);
+    let missing_data_stream = build_attach(vec![(
+        A0,
+        vec![att_entry(att_int(0x3705, 1)), att_entry(missing)],
+    )]);
+    assert!(inventory(&missing_data_stream, &Limits::default()).is_err());
+}
+#[test]
+fn attachments_forged_stale_locator_and_caps_no_partial() {
+    let (d, ds) = att_bin(0x3701, b"abc", None);
+    let bytes = build_attach(vec![(
+        A0,
+        vec![att_entry(att_int(0x3705, 1)), att_stream(d, ds)],
+    )]);
+    let mut inv = inventory(&bytes, &Limits::default()).unwrap();
+    inv.occurrences[0].flags = 0xDEAD_BEEF;
+    assert!(attachment_properties(&bytes, &inv, &Limits::default()).is_err());
+    assert!(resolve_by_value_attachment(&bytes, &inv, A0, &Limits::default()).is_err());
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    // Forged locator on data occurrence.
+    let mut forged = inv.clone();
+    let di = forged
+        .occurrences
+        .iter()
+        .position(|o| o.property_id == 0x3701)
+        .unwrap();
+    forged.occurrences[di].locator.len += 1;
+    assert!(attachment_properties(&bytes, &forged, &Limits::default()).is_err());
+    assert!(resolve_by_value_attachment(&bytes, &forged, A0, &Limits::default()).is_err());
+    // Stale inventory.
+    let other = build_attach(vec![(A0, vec![att_entry(att_int(0x3705, 2))])]);
+    assert!(attachment_properties(&other, &inv, &Limits::default()).is_err());
+    assert!(resolve_by_value_attachment(&other, &inv, A0, &Limits::default()).is_err());
+    // Caps, and empty-result still verifies.
+    let limits = Limits {
+        max_input_bytes: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        attachment_properties(&bytes, &inv, &limits),
+        Err(EvidenceError::LimitExceeded { .. })
+    ));
+    assert!(matches!(
+        resolve_by_value_attachment(&bytes, &inv, A0, &limits),
+        Err(EvidenceError::LimitExceeded { .. })
+    ));
+    let empty = build_attach(vec![]);
+    let mut einv = inventory(&empty, &Limits::default()).unwrap();
+    einv.entries.clear();
+    assert!(attachment_properties(&empty, &einv, &Limits::default()).is_err());
+    assert_eq!(atts(&empty).unwrap(), Vec::<AttachmentProperties>::new());
+}
+
+fn batch(bytes: &[u8], limits: &Limits) -> Result<Vec<AttachmentResolution>, EvidenceError> {
+    let inv = inventory(bytes, limits).expect("inventory should succeed");
+    resolve_by_value_attachments(bytes, &inv, limits)
+}
+#[test]
+fn batch_multiple_different_identical_and_empty() {
+    let (d0, ds0) = att_bin(0x3701, b"hello", None);
+    let (d1, ds1) = att_bin(0x3701, b"hello", None);
+    let (d2, ds2) = att_bin(0x3701, b"world", None);
+    let (d3, ds3) = att_bin(0x3701, b"", None);
+    let bytes = build_attach(vec![
+        (A0, vec![att_entry(att_int(0x3705, 1)), att_stream(d0, ds0)]),
+        (A1, vec![att_entry(att_int(0x3705, 1)), att_stream(d1, ds1)]),
+        (
+            "/__attach_version1.0_#00000002",
+            vec![att_entry(att_int(0x3705, 1)), att_stream(d2, ds2)],
+        ),
+        (
+            "/__attach_version1.0_#00000003",
+            vec![att_entry(att_int(0x3705, 1)), att_stream(d3, ds3)],
+        ),
+    ]);
+    let out = batch(&bytes, &Limits::default()).unwrap();
+    assert_eq!(out.len(), 4);
+    assert_eq!(
+        out[0].status,
+        AttachmentBatchStatus::ByValue {
+            data: b"hello".to_vec()
+        }
+    );
+    assert_eq!(
+        out[1].status,
+        AttachmentBatchStatus::ByValue {
+            data: b"hello".to_vec()
+        }
+    );
+    assert_ne!(
+        out[0].properties.data_occurrence_index,
+        out[1].properties.data_occurrence_index
+    );
+    assert_eq!(
+        out[2].status,
+        AttachmentBatchStatus::ByValue {
+            data: b"world".to_vec()
+        }
+    );
+    // Valid empty bytes is ByValue, not MissingData.
+    assert_eq!(
+        out[3].status,
+        AttachmentBatchStatus::ByValue { data: Vec::new() }
+    );
+    // Matches single resolver for valid values.
+    for (r, path) in out.iter().zip([
+        A0,
+        A1,
+        "/__attach_version1.0_#00000002",
+        "/__attach_version1.0_#00000003",
+    ]) {
+        if let AttachmentBatchStatus::ByValue { data } = &r.status {
+            assert_eq!(&resolve(&bytes, path).unwrap(), data);
+        }
+    }
+}
+#[test]
+fn batch_statuses_preserve_order_and_no_partial_on_error() {
+    // Mixed: method1 data, missing method, unsupported 0/2/4/5/6/7/99, method1 missing data, zero-occ storage.
+    let mut children: Vec<(&str, AttachProps)> = Vec::new();
+    let (d, ds) = att_bin(0x3701, b"x", None);
+    children.push((A0, vec![att_entry(att_int(0x3705, 1)), att_stream(d, ds)]));
+    let (d, ds) = att_bin(0x3701, b"y", None);
+    children.push((A1, vec![att_stream(d, ds)])); // missing method, data present
+    let paths = [
+        "/__attach_version1.0_#00000002",
+        "/__attach_version1.0_#00000003",
+        "/__attach_version1.0_#00000004",
+        "/__attach_version1.0_#00000005",
+        "/__attach_version1.0_#00000006",
+        "/__attach_version1.0_#00000007",
+        "/__attach_version1.0_#00000008",
+    ];
+    for (p, m) in paths.into_iter().zip([0u32, 2, 4, 5, 6, 7, 99]) {
+        let (d, ds) = att_bin(0x3701, b"z", None);
+        children.push((p, vec![att_entry(att_int(0x3705, m)), att_stream(d, ds)]));
+    }
+    children.push((
+        "/__attach_version1.0_#00000009",
+        vec![att_entry(att_int(0x3705, 1))],
+    )); // missing data
+    children.push(("/__attach_version1.0_#0000000A", vec![])); // missing method, no data
+    let bytes = build_attach(children);
+    let out = batch(&bytes, &Limits::default()).unwrap();
+    assert_eq!(out.len(), 11);
+    assert_eq!(
+        out[0].status,
+        AttachmentBatchStatus::ByValue {
+            data: b"x".to_vec()
+        }
+    );
+    assert_eq!(out[1].status, AttachmentBatchStatus::MissingMethod);
+    for (i, m) in [0u32, 2, 4, 5, 6, 7, 99].into_iter().enumerate() {
+        assert_eq!(
+            out[2 + i].status,
+            AttachmentBatchStatus::UnsupportedMethod { method: m }
+        );
+    }
+    assert_eq!(out[9].status, AttachmentBatchStatus::MissingData);
+    assert_eq!(out[10].status, AttachmentBatchStatus::MissingMethod);
+    assert_eq!(out[0].properties.storage_path, A0);
+    assert_eq!(out[1].properties.storage_path, A1);
+    for result in &out[1..] {
+        assert!(resolve(&bytes, &result.properties.storage_path).is_err());
+    }
+    // No partial: bad size in second attachment makes whole batch error.
+    let (good, gb) = att_bin(0x3701, b"good", None);
+    let (bad, bb) = att_bin(0x3701, b"bad", Some(2));
+    let mixed = build_attach(vec![
+        (
+            A0,
+            vec![att_entry(att_int(0x3705, 1)), att_stream(good, gb)],
+        ),
+        (A1, vec![att_stream(bad, bb)]),
+    ]);
+    assert!(batch(&mixed, &Limits::default()).is_err());
+    let (invalid, data) = att_bin(0x3701, b"bad", Some(2));
+    let unsupported_with_invalid_data = build_attach(vec![(
+        A0,
+        vec![att_entry(att_int(0x3705, 2)), att_stream(invalid, data)],
+    )]);
+    assert!(inventory(&unsupported_with_invalid_data, &Limits::default()).is_ok());
+    assert!(batch(&unsupported_with_invalid_data, &Limits::default()).is_err());
+    // Empty inventory -> empty batch, but tampered inv errors.
+    let empty = build_attach(vec![]);
+    assert_eq!(
+        batch(&empty, &Limits::default()).unwrap(),
+        Vec::<AttachmentResolution>::new()
+    );
+    let einv = inventory(&empty, &Limits::default()).unwrap();
+    let mut forged = einv.clone();
+    forged.entries.clear();
+    assert!(resolve_by_value_attachments(&empty, &forged, &Limits::default()).is_err());
+}
+#[test]
+fn batch_forged_tampered_limits_and_cumulative() {
+    let (d, ds) = att_bin(0x3701, b"abc", None);
+    let bytes = build_attach(vec![(
+        A0,
+        vec![att_entry(att_int(0x3705, 1)), att_stream(d, ds)],
+    )]);
+    let inv = inventory(&bytes, &Limits::default()).unwrap();
+    let mut forged = inv.clone();
+    let di = forged
+        .occurrences
+        .iter()
+        .position(|o| o.property_id == 0x3701)
+        .unwrap();
+    forged.occurrences[di].locator.len += 1;
+    assert!(resolve_by_value_attachments(&bytes, &forged, &Limits::default()).is_err());
+    let other = build_attach(vec![(A0, vec![att_entry(att_int(0x3705, 2))])]);
+    assert!(resolve_by_value_attachments(&other, &inv, &Limits::default()).is_err());
+    // Per-stream limit: stream of 3 bytes with max_stream_bytes=2.
+    let limits = Limits {
+        max_stream_bytes: 2,
+        ..Default::default()
+    };
+    assert!(matches!(
+        resolve_by_value_attachments(&bytes, &inv, &limits),
+        Err(EvidenceError::LimitExceeded { .. })
+    ));
+    // Invalid limits (zero).
+    let limits = Limits {
+        max_input_bytes: 0,
+        ..Default::default()
+    };
+    assert!(resolve_by_value_attachments(&bytes, &inv, &limits).is_err());
+    // Cumulative: two 3-byte attachments, max_referenced_bytes=4 (inventory itself probes? inventory uses max_referenced_bytes too, so use 5: each ok, cumulative 6 > 5)
+    let (d0, ds0) = att_bin(0x3701, b"abc", None);
+    let (d1, ds1) = att_bin(0x3701, b"def", None);
+    let two = build_attach(vec![
+        (A0, vec![att_entry(att_int(0x3705, 1)), att_stream(d0, ds0)]),
+        (A1, vec![att_entry(att_int(0x3705, 1)), att_stream(d1, ds1)]),
+    ]);
+    let limits = Limits {
+        max_referenced_bytes: 5,
+        ..Default::default()
+    };
+    // inventory() itself enforces cumulative referenced bytes, so batch
+    // errors before returning anything (no partial success).
+    let tinv = inventory(&two, &Limits::default()).unwrap();
+    assert!(matches!(
+        resolve_by_value_attachments(&two, &tinv, &limits),
+        Err(EvidenceError::LimitExceeded { .. })
+    ));
+    // Wrong type / size already covered via attachment_properties reuse; assert batch errors.
+    let (bad, bb) = att_bin(0x3701, b"bad", Some(2));
+    let bad_bytes = build_attach(vec![(
+        A0,
+        vec![att_entry(att_int(0x3705, 1)), att_stream(bad, bb)],
+    )]);
+    assert!(batch(&bad_bytes, &Limits::default()).is_err());
 }
