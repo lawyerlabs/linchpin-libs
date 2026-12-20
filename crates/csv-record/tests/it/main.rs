@@ -130,13 +130,98 @@ fn unicode_and_adversarial_short_inputs_keep_valid_ranges() {
                 if let Ok(records) = parse(input.as_bytes(), &Limits::default()) {
                     for (index, record) in records.iter().enumerate() {
                         assert!(record.start_line <= record.end_line);
+                        assert!(record.byte_range.start < record.byte_range.end);
+                        assert!(record.byte_range.end <= input.len());
+                        assert!(input.is_char_boundary(record.byte_range.start));
+                        assert!(input.is_char_boundary(record.byte_range.end));
                         if index > 0 {
                             assert!(records[index - 1].end_line < record.start_line);
+                            assert_eq!(records[index - 1].byte_range.end, record.byte_range.start);
+                        } else {
+                            assert_eq!(record.byte_range.start, 0);
                         }
+                    }
+                    if let Some(last) = records.last() {
+                        assert_eq!(last.byte_range.end, input.len());
                     }
                 }
             }
         }
+    }
+}
+
+fn assert_ranges(input: &[u8], expected: &[(usize, usize)]) {
+    let r = parse(input, &Limits::default()).expect("parse ok");
+    let got: Vec<(usize, usize)> = r
+        .iter()
+        .map(|x| (x.byte_range.start, x.byte_range.end))
+        .collect();
+    assert_eq!(got, expected);
+    for (prev, cur) in r.windows(2).map(|w| (&w[0], &w[1])) {
+        assert_eq!(prev.byte_range.end, cur.byte_range.start, "contiguous");
+    }
+    if let Some(last) = r.last() {
+        assert_eq!(last.byte_range.end, input.len(), "EOF ends at input length");
+    }
+}
+
+#[test]
+fn byte_ranges_raw_slices_and_contiguity() {
+    let input = b"a,b\r\nc,d\n";
+    assert_ranges(input, &[(0, 5), (5, 9)]);
+    assert_eq!(&input[p("a,b\r\nc,d\n")[0].byte_range.clone()], b"a,b\r\n");
+    // Quoted multiline, embedded CRLF preserved, terminator included.
+    let input = "a,\"x\r\ny\"\r\nlast".as_bytes();
+    let r = p("a,\"x\r\ny\"\r\nlast");
+    assert_eq!(r[0].byte_range, 0..10);
+    assert_eq!(&input[r[0].byte_range.clone()], b"a,\"x\r\ny\"\r\n");
+    assert_eq!(r[1].byte_range, 10..14);
+    // LF quoted multiline + final unterminated.
+    let r = p("\"one\ntwo\",x\ny");
+    assert_eq!(r[0].byte_range, 0..12);
+    assert_eq!(r[1].byte_range, 12..13);
+    // Blank records and trailing empty cell.
+    assert_ranges(b"\n\n", &[(0, 1), (1, 2)]);
+    assert_ranges(b"a,\n", &[(0, 3)]);
+    assert_ranges(b"a,", &[(0, 2)]);
+    assert_ranges(b"a,b\r\nc,d", &[(0, 5), (5, 8)]);
+}
+
+#[test]
+fn byte_ranges_bom_excluded_but_offsets_original() {
+    assert!(
+        parse(b"\xef\xbb\xbf", &Limits::default())
+            .expect("bom only")
+            .is_empty()
+    );
+    let input = b"\xef\xbb\xbfa,\"x\ny\"\r\nb,\xef\xbb\xbfc";
+    let r = parse(input, &Limits::default()).expect("bom parse");
+    assert_eq!(r[0].byte_range, 3..12);
+    assert_eq!(&input[r[0].byte_range.clone()], b"a,\"x\ny\"\r\n");
+    assert_eq!(r[1].byte_range, 12..18);
+    assert_eq!(&input[r[1].byte_range.clone()], b"b,\xef\xbb\xbfc");
+    // A marker at the start of a later record is field data, not a BOM.
+    let later = b"a\n\xef\xbb\xbfc";
+    let later_records = parse(later, &Limits::default()).expect("later record");
+    assert_eq!(
+        &later[later_records[1].byte_range.clone()],
+        b"\xef\xbb\xbfc"
+    );
+    assert_eq!(later_records[1].cells, ["\u{feff}c"]);
+    let double_bom = b"\xef\xbb\xbf\xef\xbb\xbfc";
+    let records = parse(double_bom, &Limits::default()).expect("double BOM");
+    assert_eq!(&double_bom[records[0].byte_range.clone()], b"\xef\xbb\xbfc");
+    assert_eq!(records[0].cells, ["\u{feff}c"]);
+    // Interior U+FEFF is data and counted in bytes.
+    let r = parse(b"\xef\xbb\xbf\"a,b\",c", &Limits::default()).expect("quoted");
+    assert_eq!(r[0].byte_range, 3..10);
+    // Round-trip: re-parsing each raw slice (BOM-free) yields same cells.
+    let input2 = b"\xef\xbb\xbf\"a,b\",c";
+    for rec in &r {
+        let again =
+            parse(&input2[rec.byte_range.clone()], &Limits::default()).expect("slice parse");
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].cells, rec.cells);
     }
 }
 
