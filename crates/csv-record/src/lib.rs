@@ -7,7 +7,12 @@
 //! consulted; tests use only synthetic strings generated in this crate.
 //!
 //! Supported dialect (anything else is an error, never guessed):
-//! * Input is UTF-8 `&[u8]`; a UTF-8 BOM is rejected, not stripped.
+//! * Input is UTF-8 `&[u8]`. A leading UTF-8 BOM (`EF BB BF`) is an encoding
+//!   marker: it is consumed before parsing, so the first record still starts
+//!   on line 1 and the marker is not included in the first field. A BOM-only input behaves like empty
+//!   input. A U+FEFF anywhere else is ordinary field data. Invalid UTF-8
+//!   (including in a would-be BOM) is an error, and `max_input_bytes` is
+//!   checked against the original input, BOM included.
 //! * Tabs and non-ASCII text are accepted; other ASCII control bytes
 //!   besides the documented line endings are rejected.
 //! * Delimiter `,`, quote `"`, record terminators CRLF or LF (a lone CR
@@ -59,16 +64,36 @@ pub struct Record {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
     InvalidUtf8,
+    /// Retained for compatibility with callers of the initial reader; a
+    /// leading UTF-8 BOM is now accepted and does not produce this error.
     UnexpectedBom,
-    InputTooLarge { limit: usize },
-    TooManyRecords { limit: usize },
-    TooManyCells { limit: usize },
-    CellTooLarge { limit: usize },
-    UnterminatedQuote { start_line: usize },
-    BareQuote { line: usize },
-    UnexpectedAfterQuote { line: usize },
-    LoneCr { line: usize },
-    ControlCharacter { line: usize },
+    InputTooLarge {
+        limit: usize,
+    },
+    TooManyRecords {
+        limit: usize,
+    },
+    TooManyCells {
+        limit: usize,
+    },
+    CellTooLarge {
+        limit: usize,
+    },
+    UnterminatedQuote {
+        start_line: usize,
+    },
+    BareQuote {
+        line: usize,
+    },
+    UnexpectedAfterQuote {
+        line: usize,
+    },
+    LoneCr {
+        line: usize,
+    },
+    ControlCharacter {
+        line: usize,
+    },
 }
 
 impl std::fmt::Display for ParseError {
@@ -114,10 +139,10 @@ pub fn parse(input: &[u8], limits: &Limits) -> Result<Vec<Record>, ParseError> {
             limit: limits.max_input_bytes,
         });
     }
-    if input.starts_with(b"\xef\xbb\xbf") {
-        return Err(ParseError::UnexpectedBom);
-    }
     let text = std::str::from_utf8(input).map_err(|_| ParseError::InvalidUtf8)?;
+    // Consume a leading BOM as an encoding marker only; line numbers and
+    // limits above already refer to the original input.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let bytes = text.as_bytes();
 
     let mut records = Vec::new();
