@@ -1,0 +1,8 @@
+[package]
+name = "linchpin-content-line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Syntax-level parser for unfolded iCalendar/vCard content lines (RFC 5545 / RFC 6350), preserving raw values and physical line ranges."

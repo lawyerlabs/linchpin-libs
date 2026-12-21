@@ -1,0 +1,10 @@
+[package]
+name = "linchpin-mcp-access"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "MCP session admission contract v1: decision types and fail-closed semantics. No I/O, no app policy."
+
+[dependencies]
