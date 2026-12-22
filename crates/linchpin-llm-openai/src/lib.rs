@@ -77,11 +77,20 @@ impl OpenAiClient {
 
     /// Non-loopback endpoints require this explicit opt-in; the default
     /// constructor rejects them.
-    pub fn with_non_loopback_allowed(endpoint: &str, model: &str, config: ClientConfig) -> Result<Self, ClientError> {
+    pub fn with_non_loopback_allowed(
+        endpoint: &str,
+        model: &str,
+        config: ClientConfig,
+    ) -> Result<Self, ClientError> {
         Self::with_options(endpoint, model, config, true)
     }
 
-    fn with_options(endpoint: &str, model: &str, config: ClientConfig, allow_non_loopback: bool) -> Result<Self, ClientError> {
+    fn with_options(
+        endpoint: &str,
+        model: &str,
+        config: ClientConfig,
+        allow_non_loopback: bool,
+    ) -> Result<Self, ClientError> {
         let base_url = validate_endpoint(endpoint, allow_non_loopback)?;
         if model.trim().is_empty() {
             return Err(ClientError);
