@@ -44,3 +44,8 @@ their transitive crates; see `ATTRIBUTION.md`.
 OCR models are **not** distributed with this repository. When OCR is used, the
 caller supplies the detection model, recognition model and dictionary as file
 paths; nothing is downloaded at build or run time.
+
+linchpin-plugin-contract uses LawyerLabs' MIT OR Apache-2.0 firm-app validator
+and approval matching code. Its dependency licenses, including ring's
+Apache-2.0 and ISC terms, are listed in
+crates/linchpin-plugin-contract/ATTRIBUTION.md.
