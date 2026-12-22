@@ -1,97 +1,26 @@
-//! Loopback-only client for local OpenAI-compatible model endpoints.
+//! OpenAI-compatible provider for `linchpin-llm` (llama.cpp, Ollama, OpenAI).
 //!
-//! The endpoint must be a literal loopback IP (`127.0.0.0/8` or `::1`) over
-//! plain HTTP. Redirects and proxies are disabled; timeouts are finite and
-//! the response body is capped. Errors carry no provider, host or content
-//! text.
+//! Loopback-only by default: the endpoint must be a literal loopback IP
+//! (`127.0.0.0/8` or `::1`) over plain HTTP, enforced at construction.
+//! Non-loopback endpoints require the explicit
+//! [`OpenAiClient::with_non_loopback_allowed`] opt-in. Redirects and proxies
+//! are disabled; timeouts are finite and the response body is capped.
 
 #![forbid(unsafe_code)]
 
-use std::fmt;
+use linchpin_llm::{ClientConfig, ClientError, Message, ProviderError, ProviderErrorKind};
 use std::io::Read;
 use std::net::IpAddr;
 use std::ops::ControlFlow;
-use std::time::Duration;
 
-/// A chat message. Tool results are untrusted data carried as plain text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChatMessage {
-    System(String),
-    User(String),
-    Tool { id: String, text: String },
-}
-
-/// Tunables for [`LocalAiClient`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClientConfig {
-    pub connect_timeout: Duration,
-    pub read_timeout: Duration,
-    pub max_response_bytes: usize,
-}
-
-impl Default for ClientConfig {
-    fn default() -> Self {
-        Self {
-            connect_timeout: Duration::from_secs(5),
-            read_timeout: Duration::from_secs(120),
-            max_response_bytes: 1024 * 1024,
-        }
-    }
-}
-
-/// Bad endpoint or model configuration. Carries no supplied text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClientError;
-
-impl fmt::Display for ClientError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("invalid endpoint or model configuration")
-    }
-}
-impl std::error::Error for ClientError {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderErrorKind {
-    Unavailable,
-    BadResponse,
-    Timeout,
-    TooLarge,
-    Cancelled,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProviderError {
-    pub kind: ProviderErrorKind,
-}
-
-impl ProviderError {
-    fn new(kind: ProviderErrorKind) -> Self {
-        Self { kind }
-    }
-}
-
-impl fmt::Display for ProviderError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = match self.kind {
-            ProviderErrorKind::Unavailable => "model provider unavailable",
-            ProviderErrorKind::BadResponse => "model provider returned a bad response",
-            ProviderErrorKind::Timeout => "model provider timed out",
-            ProviderErrorKind::TooLarge => "model provider response too large",
-            ProviderErrorKind::Cancelled => "model request cancelled",
-        };
-        f.write_str(text)
-    }
-}
-impl std::error::Error for ProviderError {}
-
-pub struct LocalAiClient {
+pub struct OpenAiClient {
     base_url: String,
     model: String,
     agent: ureq::Agent,
     config: ClientConfig,
 }
 
-fn validate_endpoint(endpoint: &str) -> Result<String, ClientError> {
+fn validate_endpoint(endpoint: &str, allow_non_loopback: bool) -> Result<String, ClientError> {
     let rest = endpoint.strip_prefix("http://").ok_or(ClientError)?;
     if rest.is_empty() || rest.contains(['?', '#', '@']) {
         return Err(ClientError);
@@ -120,7 +49,7 @@ fn validate_endpoint(endpoint: &str) -> Result<String, ClientError> {
         }
     };
     let ip: IpAddr = host.parse().map_err(|_| ClientError)?;
-    if !ip.is_loopback() {
+    if !ip.is_loopback() && !allow_non_loopback {
         return Err(ClientError);
     }
     let port = match port {
@@ -141,9 +70,28 @@ fn validate_endpoint(endpoint: &str) -> Result<String, ClientError> {
     Ok(format!("http://{host_str}:{port}"))
 }
 
-impl LocalAiClient {
+impl OpenAiClient {
     pub fn new(endpoint: &str, model: &str, config: ClientConfig) -> Result<Self, ClientError> {
-        let base_url = validate_endpoint(endpoint)?;
+        Self::with_options(endpoint, model, config, false)
+    }
+
+    /// Non-loopback endpoints require this explicit opt-in; the default
+    /// constructor rejects them.
+    pub fn with_non_loopback_allowed(
+        endpoint: &str,
+        model: &str,
+        config: ClientConfig,
+    ) -> Result<Self, ClientError> {
+        Self::with_options(endpoint, model, config, true)
+    }
+
+    fn with_options(
+        endpoint: &str,
+        model: &str,
+        config: ClientConfig,
+        allow_non_loopback: bool,
+    ) -> Result<Self, ClientError> {
+        let base_url = validate_endpoint(endpoint, allow_non_loopback)?;
         if model.trim().is_empty() {
             return Err(ClientError);
         }
@@ -165,16 +113,16 @@ impl LocalAiClient {
 
     pub fn complete(
         &self,
-        messages: &[ChatMessage],
+        messages: &[Message],
         sink: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<String, ProviderError> {
         let payload = serde_json::json!({
             "model": self.model,
             "stream": true,
             "messages": messages.iter().map(|m| match m {
-                ChatMessage::System(t) => serde_json::json!({"role": "system", "content": t}),
-                ChatMessage::User(t) => serde_json::json!({"role": "user", "content": t}),
-                ChatMessage::Tool { id, text } => serde_json::json!({"role": "tool", "tool_call_id": id, "content": text}),
+                Message::System(t) => serde_json::json!({"role": "system", "content": t}),
+                Message::User(t) => serde_json::json!({"role": "user", "content": t}),
+                Message::Tool { id, text } => serde_json::json!({"role": "tool", "tool_call_id": id, "content": text}),
             }).collect::<Vec<_>>(),
         });
         let url = format!("{}/v1/chat/completions", self.base_url);
