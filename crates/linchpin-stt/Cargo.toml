@@ -1,0 +1,26 @@
+[package]
+name = "linchpin-stt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Local batch transcription: Transcriber trait with optional whisper-rs and candle backends. No network, no app policy."
+
+[features]
+default = []
+whisper-rs = ["dep:whisper-rs"]
+candle = ["dep:candle", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:byteorder", "dep:rand", "dep:serde_json"]
+
+[dependencies]
+whisper-rs = { version = "=0.16.0", optional = true }
+
+candle = { package = "candle-core", version = "=0.11.1", optional = true }
+candle-nn = { version = "=0.11.1", optional = true }
+candle-transformers = { version = "=0.11.1", optional = true }
+tokenizers = { version = "=0.22", optional = true }
+byteorder = { version = "=1", optional = true }
+rand = { version = "=0.9", optional = true }
+serde_json = { version = "1", optional = true, default-features = false, features = ["std"] }
+
+[dev-dependencies]

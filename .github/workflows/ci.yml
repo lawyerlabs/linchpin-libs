@@ -56,5 +56,7 @@ jobs:
         run: cargo check --workspace --locked
       - name: Check (doc-convert, ocr)
         run: cargo check -p doc-convert --features ocr --locked
+      - name: Check and test (STT backends)
+        run: cargo test -p linchpin-stt --all-features --locked
       - name: Test
         run: cargo test --workspace --locked
