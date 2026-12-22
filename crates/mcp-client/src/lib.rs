@@ -62,9 +62,12 @@ impl ServerConfig {
 
 /// Supplies a credential for a server at call time. Implementations read
 /// from the platform secret store; they return `NoCredential` when no
-/// credential exists rather than inventing one.
+/// credential exists rather than inventing one. Credentials are per-user
+/// (BYOK): `staff` is the authenticated staff member acting, so a
+/// provider can select that user's key for the server. Implementations
+/// must never return another staff member's credential.
 pub trait CredentialProvider {
-    fn credential(&self, server: &ServerConfig) -> Result<String, ClientError>;
+    fn credential(&self, server: &ServerConfig, staff: &str) -> Result<String, ClientError>;
 }
 
 /// Admission decision for one agent acting for one staff member.
@@ -218,11 +221,15 @@ impl<T: Transport, C: CredentialProvider, G: AdmissionGate> McpClient<T, C, G> {
         self.config(server_id)
     }
 
-    fn credential_for(&self, server: &ServerConfig) -> Result<Option<String>, ClientError> {
+    fn credential_for(
+        &self,
+        server: &ServerConfig,
+        staff: &str,
+    ) -> Result<Option<String>, ClientError> {
         if server.auth == AuthKind::None {
             return Ok(None);
         }
-        Ok(Some(self.credentials.credential(server)?))
+        Ok(Some(self.credentials.credential(server, staff)?))
     }
 
     pub fn initialize(
@@ -232,7 +239,7 @@ impl<T: Transport, C: CredentialProvider, G: AdmissionGate> McpClient<T, C, G> {
         staff: &str,
     ) -> Result<Value, ClientError> {
         let server = self.authorize(server_id, agent, staff)?;
-        let cred = self.credential_for(server)?;
+        let cred = self.credential_for(server, staff)?;
         let resp = self.transport.request(
             server,
             cred.as_deref(),
@@ -253,7 +260,7 @@ impl<T: Transport, C: CredentialProvider, G: AdmissionGate> McpClient<T, C, G> {
         staff: &str,
     ) -> Result<Vec<ToolInfo>, ClientError> {
         let server = self.authorize(server_id, agent, staff)?;
-        let cred = self.credential_for(server)?;
+        let cred = self.credential_for(server, staff)?;
         let resp = self
             .transport
             .request(server, cred.as_deref(), "tools/list", json!({}))?;
@@ -292,7 +299,7 @@ impl<T: Transport, C: CredentialProvider, G: AdmissionGate> McpClient<T, C, G> {
         if !server.allowlist.contains(tool) {
             return Err(ClientError::ToolDenied(tool.to_string()));
         }
-        let cred = self.credential_for(server)?;
+        let cred = self.credential_for(server, staff)?;
         let resp = self.transport.request(
             server,
             cred.as_deref(),
