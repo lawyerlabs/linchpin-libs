@@ -325,6 +325,7 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
+ "serde",
  "wasm-bindgen",
  "windows-link 0.2.1",
 ]
@@ -1114,6 +1115,15 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "ureq",
+]
+
+[[package]]
+name = "linchpin-mcp-client"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
