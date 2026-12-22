@@ -1109,9 +1109,14 @@ name = "linchpin-guard"
 version = "0.1.0"
 
 [[package]]
-name = "linchpin-local-ai"
+name = "linchpin-llm"
+version = "0.1.0"
+
+[[package]]
+name = "linchpin-llm-openai"
 version = "0.1.0"
 dependencies = [
+ "linchpin-llm",
  "serde_json",
  "ureq",
 ]

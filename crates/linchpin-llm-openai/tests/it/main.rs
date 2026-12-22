@@ -1,4 +1,5 @@
-use linchpin_local_ai::{ChatMessage, ClientConfig, LocalAiClient, ProviderErrorKind};
+use linchpin_llm::{ClientConfig, Message as ChatMessage, ProviderErrorKind};
+use linchpin_llm_openai::OpenAiClient as LocalAiClient;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::ops::ControlFlow;
