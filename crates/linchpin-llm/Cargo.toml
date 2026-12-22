@@ -1,0 +1,10 @@
+[package]
+name = "linchpin-llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Transport-neutral core for Linchpin LLM providers: request/response types and error hygiene. No endpoint policy, no chat or extraction semantics."
+
+[dependencies]
