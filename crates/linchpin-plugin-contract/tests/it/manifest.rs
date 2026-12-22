@@ -4,7 +4,7 @@ use serde_json::Value;
 #[test]
 fn approved_manifest_vectors() {
     let fixture: Value =
-        serde_json::from_str(include_str!("fixtures/manifest-schema2-vectors.json")).unwrap();
+        serde_json::from_str(include_str!("../fixtures/manifest-schema2-vectors.json")).unwrap();
     let vectors = fixture["vectors"].as_array().unwrap();
     for vector in vectors {
         let result = Manifest::parse(vector["raw"].as_str().unwrap().as_bytes());

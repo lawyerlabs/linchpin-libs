@@ -2,7 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod approval;
+pub mod catalogue;
 pub mod manifest;
+pub mod wire;
 
 use std::fmt::Write;
 

@@ -11,6 +11,9 @@ description = "External plugin shared contract: manifest schema 2, wire v2, appr
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+url.workspace = true
+chrono.workspace = true
+ring.workspace = true
 
 [dev-dependencies]
 serde_json = { workspace = true }

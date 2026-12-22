@@ -1727,9 +1727,12 @@ dependencies = [
 name = "linchpin-plugin-contract"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
+ "url",
 ]
 
 [[package]]
