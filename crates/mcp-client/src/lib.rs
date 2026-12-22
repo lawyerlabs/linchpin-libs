@@ -126,10 +126,11 @@ pub struct ToolInfo {
     pub description: Option<String>,
 }
 
-/// Transport: sends one JSON-RPC request, returns the parsed response.
-/// Implementations must not retry into a different server or fabricate
-/// responses on failure. The app provides this; this crate does not
-/// fetch anything itself.
+/// Transport: sends one JSON-RPC request, returns the parsed full
+/// JSON-RPC response envelope (`{"jsonrpc": "2.0", "result": …}` or
+/// `"error"`). The client unwraps it via [`parse_response`]; transports
+/// must not pre-unwrap the `result` or fabricate responses on failure.
+/// The app provides this; this crate does not fetch anything itself.
 pub trait Transport {
     fn request(
         &self,
@@ -232,7 +233,7 @@ impl<T: Transport, C: CredentialProvider, G: AdmissionGate> McpClient<T, C, G> {
     ) -> Result<Value, ClientError> {
         let server = self.authorize(server_id, agent, staff)?;
         let cred = self.credential_for(server)?;
-        self.transport.request(
+        let resp = self.transport.request(
             server,
             cred.as_deref(),
             "initialize",
@@ -241,7 +242,8 @@ impl<T: Transport, C: CredentialProvider, G: AdmissionGate> McpClient<T, C, G> {
                 "capabilities": {},
                 "clientInfo": { "name": "linchpin-mcp-client", "version": "0.1.0" }
             }),
-        )
+        )?;
+        parse_response(&resp)
     }
 
     pub fn list_tools(
@@ -255,6 +257,7 @@ impl<T: Transport, C: CredentialProvider, G: AdmissionGate> McpClient<T, C, G> {
         let resp = self
             .transport
             .request(server, cred.as_deref(), "tools/list", json!({}))?;
+        let resp = parse_response(&resp)?;
         let tools = resp.get("tools").and_then(Value::as_array).ok_or_else(|| {
             ClientError::Unavailable("tools/list result had no tools array".into())
         })?;
@@ -290,12 +293,13 @@ impl<T: Transport, C: CredentialProvider, G: AdmissionGate> McpClient<T, C, G> {
             return Err(ClientError::ToolDenied(tool.to_string()));
         }
         let cred = self.credential_for(server)?;
-        let result = self.transport.request(
+        let resp = self.transport.request(
             server,
             cred.as_deref(),
             "tools/call",
             json!({ "name": tool, "arguments": args }),
         )?;
+        let result = parse_response(&resp)?;
         Ok(ProvenancedResult {
             server_id: server_id.to_string(),
             tool: tool.to_string(),

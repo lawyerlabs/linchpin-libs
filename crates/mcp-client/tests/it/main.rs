@@ -35,9 +35,11 @@ impl Transport for FakeTransport {
             .unwrap()
             .push((server.id.clone(), method.to_string()));
         if method == "tools/list" {
-            Ok(json!({"tools": [{"name": "get_case", "description": "metadata"}]}))
+            Ok(
+                json!({"jsonrpc": "2.0", "result": {"tools": [{"name": "get_case", "description": "metadata"}]}}),
+            )
         } else {
-            Ok(json!({"ok": true}))
+            Ok(json!({"jsonrpc": "2.0", "result": {"ok": true}}))
         }
     }
 }
@@ -195,6 +197,37 @@ fn parse_response_body_handles_json_and_sse() {
         json!(true)
     );
     assert!(parse_response_body("not json").is_none());
+}
+
+#[test]
+fn server_error_envelope_surfaces_as_server_error() {
+    struct ErrTransport;
+    impl Transport for ErrTransport {
+        fn request(
+            &self,
+            _server: &ServerConfig,
+            _cred: Option<&str>,
+            _method: &str,
+            _params: Value,
+        ) -> Result<Value, ClientError> {
+            Ok(json!({"jsonrpc": "2.0", "error": {"code": -32601, "message": "method not found"}}))
+        }
+    }
+    let c = McpClient::new(
+        vec![server("canlii", AuthKind::HeaderKey, &["get_case"])],
+        ErrTransport,
+        MapCreds(BTreeMap::from([("canlii".into(), "k".into())])),
+        AllowOne {
+            agent: "agent-1".into(),
+            staff: "staff-a".into(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        c.call_tool("canlii", "get_case", json!({}), "agent-1", "staff-a")
+            .unwrap_err(),
+        ClientError::ServerError(_)
+    ));
 }
 
 #[test]
