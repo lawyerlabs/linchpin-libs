@@ -31,5 +31,6 @@ chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
 zip = { version = "=9.10.0", default-features = false, features = ["deflate"] }
 # Loopback-only local model client; json feature for request encoding.
 ureq = { version = "3", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 quick-xml = { version = "=0.42.0", default-features = false }
