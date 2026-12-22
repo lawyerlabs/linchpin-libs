@@ -46,7 +46,7 @@ impl Transport for FakeTransport {
 
 struct MapCreds(BTreeMap<String, String>);
 impl CredentialProvider for MapCreds {
-    fn credential(&self, server: &ServerConfig) -> Result<String, ClientError> {
+    fn credential(&self, server: &ServerConfig, _staff: &str) -> Result<String, ClientError> {
         self.creds_get(server)
     }
 }
