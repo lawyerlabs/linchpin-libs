@@ -1,0 +1,13 @@
+[package]
+name = "linchpin-llm-openrouter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "OpenRouter provider for linchpin-llm: cloud-only, HTTPS, API-key authenticated. Importing this crate is a deliberate cloud choice."
+
+[dependencies]
+linchpin-llm = { path = "../linchpin-llm" }
+serde_json.workspace = true
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
