@@ -39,6 +39,12 @@ Additional direct dependencies of `xlsx-cells`:
 `tract-core` 0.22.7 (MIT OR Apache-2.0, https://github.com/snipsco/tract) and
 their transitive crates; see `ATTRIBUTION.md`.
 
+The local, default-off Capture WebM candidate uses `webm-iterable` 0.7.1
+(MIT), `opus-rs` commit 9a0bf4246f8f3a912ec0694fa0e0cd383881c851
+(BSD-3-Clause), and `hound` 3.5.1 (Apache-2.0). See
+`crates/linchpin-stt/ATTRIBUTION.md` for the transitive dependencies and
+fixture provenance.
+
 ## OCR models
 
 OCR models are **not** distributed with this repository. When OCR is used, the

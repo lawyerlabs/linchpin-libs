@@ -20,6 +20,19 @@ file paths; they are never downloaded, bundled or committed.
 | `rand` | =0.9 | MIT OR Apache-2.0 | crates.io | Transitive of candle stack (feature `candle`) |
 | `serde_json` | 1 | MIT OR Apache-2.0 | crates.io | Config parsing (feature `candle`) |
 
+## Local, default-off WebM candidate
+
+| Crate | Version | Licence | Source | Role |
+|---|---|---|---|---|
+| `webm-iterable` and `ebml-iterable` | =0.7.1 | MIT | https://github.com/austinleroy/webm-iterable | WebM tags, blocks and signed discard padding |
+| `opus-rs` | Git commit `9a0bf4246f8f3a912ec0694fa0e0cd383881c851` | BSD-3-Clause | https://github.com/restsend/opus-rs/pull/119 | Pure-Rust Opus packet decoding |
+| `fearless_simd` | =1.4.0 in lockfile | Apache-2.0 OR MIT | crates.io | Transitive of `opus-rs` |
+| `hound` | =3.5.1 | Apache-2.0 | https://github.com/ruuda/hound | Canonical PCM16 WAV writing |
+
+The dependency tree was checked with `cargo tree -p linchpin-stt --features webm
+-e normal,build --format '{p} {l}'`. The owner
+approved the `opus-rs` and `webm-iterable` dependencies on 2026-12-23.
+
 ## Model weights (caller-supplied, not bundled)
 
 | Weights | Licence | Source |
@@ -32,3 +45,4 @@ file paths; they are never downloaded, bundled or committed.
 | File | Provenance |
 |---|---|
 | `src/melfilters.bytes` | Whisper mel-filterbank table (80 bins), standard Whisper constants; sha256 `85818f156f7e189453901a515e4726d270d307f976e161cf9403e8caab405498`. Ported from `lawyerlabs/linchpin-client` PR #162 (`feat/capture-stt`), where it was generated from the Whisper mel filterbank definition. |
+| `tests/fixtures/padded-tone.webm` | Synthetic 440 Hz, 100 ms mono sine generated with `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=48000:duration=0.1 -c:a libopus -frame_duration 20 padded-tone.webm`. SHA-256 `554bb4dfabf0ff989acc5a4eab0e30cc5248079b31508a0df4b45de9630eb17c`. |
