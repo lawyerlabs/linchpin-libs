@@ -30,7 +30,8 @@ file paths; they are never downloaded, bundled or committed.
 | `hound` | =3.5.1 | Apache-2.0 | https://github.com/ruuda/hound | Canonical PCM16 WAV writing |
 
 The dependency tree was checked with `cargo tree -p linchpin-stt --features webm
--e normal,build --format '{p} {l}'`. Distribution approval remains pending.
+-e normal,build --format '{p} {l}'`. The owner
+approved the `opus-rs` and `webm-iterable` dependencies on 2026-12-23.
 
 ## Model weights (caller-supplied, not bundled)
 

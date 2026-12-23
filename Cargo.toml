@@ -36,10 +36,8 @@ ureq = { version = "3", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 quick-xml = { version = "=0.42.0", default-features = false }
-# WebM/Opus decoding for linchpin-stt `webm` feature only. Symphonia is
-# MPL-2.0 under a scoped, owner-approved exception (see NOTICE and
-# crates/linchpin-stt/ATTRIBUTION.md): unmodified, default features off,
-# Default-off Capture candidate from the local qualification.
+# WebM/Opus decoding for the default-off linchpin-stt `webm` feature only.
+# See NOTICE and crates/linchpin-stt/ATTRIBUTION.md.
 webm-iterable = "=0.7.1"
 opus-rs = { git = "https://github.com/restsend/opus-rs", rev = "9a0bf4246f8f3a912ec0694fa0e0cd383881c851" }
 hound = { version = "=3.5.1", default-features = false }
