@@ -10,10 +10,15 @@ description = "Local batch transcription: Transcriber trait with optional whispe
 [features]
 default = []
 whisper-rs = ["dep:whisper-rs"]
+webm = ["dep:symphonia", "dep:opus-rs", "dep:hound"]
 candle = ["dep:candle", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:byteorder", "dep:rand", "dep:serde_json"]
 
 [dependencies]
 whisper-rs = { version = "=0.16.0", optional = true }
+
+symphonia = { workspace = true, optional = true }
+opus-rs = { workspace = true, optional = true }
+hound = { workspace = true, optional = true }
 
 candle = { package = "candle-core", version = "=0.11.1", optional = true }
 candle-nn = { version = "=0.11.1", optional = true }

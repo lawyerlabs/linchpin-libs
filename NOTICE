@@ -39,6 +39,15 @@ Additional direct dependencies of `xlsx-cells`:
 `tract-core` 0.22.7 (MIT OR Apache-2.0, https://github.com/snipsco/tract) and
 their transitive crates; see `ATTRIBUTION.md`.
 
+Scoped exception: `linchpin-stt`'s default-off `webm` feature uses the
+unmodified Symphonia 0.6.1 (MPL-2.0) with the `mkv` feature only, approved
+by the owner solely for Capture's shared WebM/Opus decoder. This is not a
+blanket MPL allowance. See `crates/linchpin-stt/ATTRIBUTION.md` for the
+scoped exception and its transitive crates. This local trial uses
+`opus-rs` 0.1.42 (BSD-3-Clause) and `hound` (Apache-2.0).
+The local Symphonia demux patch for exact discard padding is outside that
+distribution approval.
+
 ## OCR models
 
 OCR models are **not** distributed with this repository. When OCR is used, the
