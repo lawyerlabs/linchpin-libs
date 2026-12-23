@@ -39,3 +39,36 @@ fn approved_binding_vectors() {
         assert_eq!(result.err(), expected, "{}", vector["name"]);
     }
 }
+
+/// The `non_https_destination_invalid` vector also differs from the configured
+/// destination. Here both sides agree, so only the URL checks can reject it.
+#[test]
+fn a_matching_destination_must_be_a_plain_https_url() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/approval-vectors.json")).unwrap();
+    let raw = fixture["manifests"]["existing_read"].as_str().unwrap();
+    let check = |destination: &str| {
+        let mut approval = fixture["reference_approvals"]["existing_read"].clone();
+        approval["backend"]["destination"] = destination.into();
+        check_approval(
+            raw.as_bytes(),
+            &serde_json::to_vec(&approval).unwrap(),
+            Some(destination),
+        )
+        .err()
+    };
+    assert_eq!(check("https://canlii.firm.example/v1"), None);
+    for destination in [
+        "http://canlii.firm.example/v1",
+        "https://user@canlii.firm.example/v1",
+        "https://:password@canlii.firm.example/v1",
+        "https://canlii.firm.example/v1#fragment",
+        "canlii.firm.example/v1",
+    ] {
+        assert_eq!(
+            check(destination),
+            Some(ApprovalError::BackendMismatch),
+            "{destination}"
+        );
+    }
+}
