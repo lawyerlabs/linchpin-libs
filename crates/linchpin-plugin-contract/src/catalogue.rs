@@ -8,7 +8,16 @@ pub const SIGNATURE_DOMAIN: &[u8] = b"linchpin-plugin-catalogue-v1\0";
 /// Verify the exact UTF-8 catalogue bytes before handing them to a reader.
 /// A valid catalogue entry does not give a plugin deployment approval.
 pub fn verify_catalogue(body: &[u8], signature: &[u8; 64], public_key: &[u8; 32]) -> bool {
-    let signed = [SIGNATURE_DOMAIN, body].concat();
+    verify_ed25519(SIGNATURE_DOMAIN, body, signature, public_key)
+}
+
+pub(crate) fn verify_ed25519(
+    domain: &[u8],
+    body: &[u8],
+    signature: &[u8; 64],
+    public_key: &[u8; 32],
+) -> bool {
+    let signed = [domain, body].concat();
     UnparsedPublicKey::new(&ED25519, public_key)
         .verify(&signed, signature)
         .is_ok()

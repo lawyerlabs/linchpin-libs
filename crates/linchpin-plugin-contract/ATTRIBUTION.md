@@ -7,7 +7,7 @@ MIT OR Apache-2.0.
 | Dependency | License | Use |
 |---|---|---|
 | [chrono](https://crates.io/crates/chrono) | MIT OR Apache-2.0 | Parse source timestamps |
-| [ring](https://crates.io/crates/ring) | Apache-2.0 AND ISC | Verify catalogue signatures |
+| [ring](https://crates.io/crates/ring) | Apache-2.0 AND ISC | Verify catalogue and app plugin signatures |
 | [serde](https://crates.io/crates/serde) and [serde_json](https://crates.io/crates/serde_json) | MIT OR Apache-2.0 | Decode bounded JSON |
 | [sha2](https://crates.io/crates/sha2) | MIT OR Apache-2.0 | Digest exact manifest bytes |
 | [url](https://crates.io/crates/url) | MIT OR Apache-2.0 | Check HTTPS destinations and links |
