@@ -13,6 +13,9 @@
 
 pub mod whisper;
 
+#[cfg(feature = "webm")]
+pub mod webm;
+
 #[cfg(feature = "candle")]
 pub mod candle_whisper;
 

@@ -1,150 +1,29 @@
-//! Loopback-only client for local OpenAI-compatible model endpoints.
+//! OpenRouter provider for `linchpin-llm`.
 //!
-//! The endpoint must be a literal loopback IP (`127.0.0.0/8` or `::1`) over
-//! plain HTTP. Redirects and proxies are disabled; timeouts are finite and
-//! the response body is capped. Errors carry no provider, host or content
-//! text.
+//! Cloud-only: fixed HTTPS endpoint at `https://openrouter.ai/api/v1`,
+//! API-key authenticated. There is no local or loopback mode; importing
+//! this crate is a deliberate cloud choice. Redirects are disabled,
+//! timeouts are finite, the response body is capped, and errors carry no
+//! key, host, or content text.
 
 #![forbid(unsafe_code)]
 
-use std::fmt;
+use linchpin_llm::{ClientConfig, ClientError, Message, ProviderError, ProviderErrorKind};
 use std::io::Read;
-use std::net::IpAddr;
 use std::ops::ControlFlow;
-use std::time::Duration;
 
-/// A chat message. Tool results are untrusted data carried as plain text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChatMessage {
-    System(String),
-    User(String),
-    Tool { id: String, text: String },
-}
+const BASE_URL: &str = "https://openrouter.ai/api/v1";
 
-/// Tunables for [`LocalAiClient`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClientConfig {
-    pub connect_timeout: Duration,
-    pub read_timeout: Duration,
-    pub max_response_bytes: usize,
-}
-
-impl Default for ClientConfig {
-    fn default() -> Self {
-        Self {
-            connect_timeout: Duration::from_secs(5),
-            read_timeout: Duration::from_secs(120),
-            max_response_bytes: 1024 * 1024,
-        }
-    }
-}
-
-/// Bad endpoint or model configuration. Carries no supplied text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClientError;
-
-impl fmt::Display for ClientError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("invalid endpoint or model configuration")
-    }
-}
-impl std::error::Error for ClientError {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderErrorKind {
-    Unavailable,
-    BadResponse,
-    Timeout,
-    TooLarge,
-    Cancelled,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProviderError {
-    pub kind: ProviderErrorKind,
-}
-
-impl ProviderError {
-    fn new(kind: ProviderErrorKind) -> Self {
-        Self { kind }
-    }
-}
-
-impl fmt::Display for ProviderError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = match self.kind {
-            ProviderErrorKind::Unavailable => "model provider unavailable",
-            ProviderErrorKind::BadResponse => "model provider returned a bad response",
-            ProviderErrorKind::Timeout => "model provider timed out",
-            ProviderErrorKind::TooLarge => "model provider response too large",
-            ProviderErrorKind::Cancelled => "model request cancelled",
-        };
-        f.write_str(text)
-    }
-}
-impl std::error::Error for ProviderError {}
-
-pub struct LocalAiClient {
-    base_url: String,
+pub struct OpenRouterClient {
+    api_key: String,
     model: String,
     agent: ureq::Agent,
     config: ClientConfig,
 }
 
-fn validate_endpoint(endpoint: &str) -> Result<String, ClientError> {
-    let rest = endpoint.strip_prefix("http://").ok_or(ClientError)?;
-    if rest.is_empty() || rest.contains(['?', '#', '@']) {
-        return Err(ClientError);
-    }
-    let (authority, path) = match rest.split_once('/') {
-        Some((a, p)) => (a, Some(p)),
-        None => (rest, None),
-    };
-    if let Some(p) = path
-        && !p.is_empty()
-    {
-        return Err(ClientError);
-    }
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-        let (ip, after) = rest.split_once(']').ok_or(ClientError)?;
-        let port = match after.strip_prefix(':') {
-            Some(p) => Some(p),
-            None if after.is_empty() => None,
-            _ => return Err(ClientError),
-        };
-        (ip, port)
-    } else {
-        match authority.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (authority, None),
-        }
-    };
-    let ip: IpAddr = host.parse().map_err(|_| ClientError)?;
-    if !ip.is_loopback() {
-        return Err(ClientError);
-    }
-    let port = match port {
-        Some(p) => {
-            let n: u16 = p.parse().map_err(|_| ClientError)?;
-            if n == 0 {
-                return Err(ClientError);
-            }
-            n
-        }
-        None => 80,
-    };
-    let host_str = if ip.is_ipv6() {
-        format!("[{ip}]")
-    } else {
-        ip.to_string()
-    };
-    Ok(format!("http://{host_str}:{port}"))
-}
-
-impl LocalAiClient {
-    pub fn new(endpoint: &str, model: &str, config: ClientConfig) -> Result<Self, ClientError> {
-        let base_url = validate_endpoint(endpoint)?;
-        if model.trim().is_empty() {
+impl OpenRouterClient {
+    pub fn new(api_key: &str, model: &str, config: ClientConfig) -> Result<Self, ClientError> {
+        if api_key.trim().is_empty() || model.trim().is_empty() {
             return Err(ClientError);
         }
         let agent = ureq::Agent::config_builder()
@@ -156,7 +35,7 @@ impl LocalAiClient {
             .build()
             .new_agent();
         Ok(Self {
-            base_url,
+            api_key: api_key.to_owned(),
             model: model.to_owned(),
             agent,
             config,
@@ -165,22 +44,22 @@ impl LocalAiClient {
 
     pub fn complete(
         &self,
-        messages: &[ChatMessage],
+        messages: &[Message],
         sink: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<String, ProviderError> {
         let payload = serde_json::json!({
             "model": self.model,
             "stream": true,
             "messages": messages.iter().map(|m| match m {
-                ChatMessage::System(t) => serde_json::json!({"role": "system", "content": t}),
-                ChatMessage::User(t) => serde_json::json!({"role": "user", "content": t}),
-                ChatMessage::Tool { id, text } => serde_json::json!({"role": "tool", "tool_call_id": id, "content": text}),
+                Message::System(t) => serde_json::json!({"role": "system", "content": t}),
+                Message::User(t) => serde_json::json!({"role": "user", "content": t}),
+                Message::Tool { id, text } => serde_json::json!({"role": "tool", "tool_call_id": id, "content": text}),
             }).collect::<Vec<_>>(),
         });
-        let url = format!("{}/v1/chat/completions", self.base_url);
         let response = self
             .agent
-            .post(&url)
+            .post(&format!("{BASE_URL}/chat/completions"))
+            .header("Authorization", &format!("Bearer {}", self.api_key))
             .header("Accept", "text/event-stream")
             .send_json(payload)
             .map_err(map_ureq_error)?;
@@ -192,9 +71,6 @@ impl LocalAiClient {
         let mut full = String::new();
         let mut line: Vec<u8> = Vec::new();
         loop {
-            // Read at most one byte past the remaining budget, so a
-            // newline-free body is rejected as TooLarge without waiting
-            // for EOF or allocating unboundedly.
             let remaining = self.config.max_response_bytes.saturating_sub(total);
             let allowance = (remaining + 1).clamp(1, 8192);
             let mut chunk = vec![0u8; allowance];
@@ -222,7 +98,6 @@ impl LocalAiClient {
                 }
             }
         }
-        // EOF before [DONE] (including empty/non-SSE bodies).
         Err(bad_response())
     }
 }
@@ -276,7 +151,6 @@ fn is_timeout_io(e: &std::io::Error) -> bool {
     if e.kind() == std::io::ErrorKind::TimedOut {
         return true;
     }
-    // ureq may wrap a timeout in an io error carrying the ureq error as source.
     if let Some(inner) = e.get_ref()
         && let Some(ureq_err) = inner.downcast_ref::<ureq::Error>()
         && matches!(ureq_err, ureq::Error::Timeout(_))
