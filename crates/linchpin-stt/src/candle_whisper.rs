@@ -65,6 +65,19 @@ impl Transcriber for CandleTranscriber {
                 .map_err(|e| TranscribeError(format!("config: {e}")))?,
         )
         .map_err(|e| TranscribeError(format!("config parse: {e}")))?;
+        let max_frames = config
+            .max_source_positions
+            .checked_mul(2)
+            .filter(|frames| *frames > 0)
+            .ok_or_else(|| TranscribeError("invalid Whisper encoder window".into()))?;
+        let max_samples = max_frames
+            .checked_mul(m::HOP_LENGTH)
+            .ok_or_else(|| TranscribeError("invalid Whisper encoder window".into()))?;
+        if samples.len() > max_samples {
+            return Err(TranscribeError(
+                "audio exceeds the Whisper encoder window".into(),
+            ));
+        }
         let tokenizer = Tokenizer::from_file(self.dir.join("tokenizer.json"))
             .map_err(|e| TranscribeError(format!("tokenizer: {e}")))?;
         let weights = std::fs::read(self.dir.join("model.safetensors"))
@@ -85,6 +98,10 @@ impl Transcriber for CandleTranscriber {
             &device,
         )
         .map_err(|e| TranscribeError(format!("mel tensor: {e}")))?;
+        // Candle pads the final 15 seconds, including for full encoder windows.
+        let mel = mel
+            .narrow(2, 0, (mel_len / config.num_mel_bins).min(max_frames))
+            .map_err(|e| TranscribeError(format!("mel window: {e}")))?;
 
         let suppress: Vec<f32> = (0..config.vocab_size as u32)
             .map(|i| {
