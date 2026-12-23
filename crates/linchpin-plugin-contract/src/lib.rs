@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod app;
 pub mod approval;
 pub mod catalogue;
 pub mod manifest;
