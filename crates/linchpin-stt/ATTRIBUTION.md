@@ -20,29 +20,17 @@ file paths; they are never downloaded, bundled or committed.
 | `rand` | =0.9 | MIT OR Apache-2.0 | crates.io | Transitive of candle stack (feature `candle`) |
 | `serde_json` | 1 | MIT OR Apache-2.0 | crates.io | Config parsing (feature `candle`) |
 
-## Scoped licence exception: Symphonia (feature `webm` only)
-
-The repository allowlist (see `crates/doc-convert/ATTRIBUTION.md`) is
-permissive-only. The owner explicitly approved the **unmodified**
-Symphonia 0.6.1, `default-features = false` with the `mkv` feature only,
-for Capture's shared WebM/Opus decoder in `linchpin-stt` (feature `webm`,
-off by default). This is a scoped exception for that one use; it is **not**
-a blanket MPL-2.0 allowance and does not authorise Symphonia elsewhere or
-with any other feature. Symphonia 0.6.1 ships no Opus codec, so it is used
-for Matroska/WebM demultiplexing only; Opus packets are decoded by
-`opus-rs` in this local trial. The enabled tree was audited with `cargo tree -p linchpin-stt
---features webm -e normal --format '{p}||{l}||{r}'`: the only MPL-2.0
-crates are the Symphonia family (`symphonia-core`, `symphonia-common`,
-`symphonia-metadata`, `symphonia-format-mkv`); every other transitive
-crate is permissive (MIT, Apache-2.0, Zlib, Unicode-3.0 combinations).
-No further exception was required.
+## Local, default-off WebM candidate
 
 | Crate | Version | Licence | Source | Role |
 |---|---|---|---|---|
-| `symphonia` | =0.6.1 | MPL-2.0 (scoped exception above) | https://github.com/pdeljanov/symphonia | WebM/Matroska demuxing, `mkv` feature only (feature `webm`) |
-| `symphonia-core` / `symphonia-common` / `symphonia-metadata` / `symphonia-format-mkv` | =0.6.1 | MPL-2.0 (same scoped exception) | Symphonia workspace | Transitive of `symphonia` `mkv` feature |
-| `opus-rs` | =0.1.42 | BSD-3-Clause | https://github.com/restsend/opus-rs | Pure-Rust Opus packet decoding (local `webm` trial) |
-| `hound` | =3.5.1 | Apache-2.0 | https://github.com/ruuda/hound | Canonical PCM16 WAV writing (feature `webm`) |
+| `webm-iterable` and `ebml-iterable` | =0.7.1 | MIT | https://github.com/austinleroy/webm-iterable | WebM tags, blocks and signed discard padding |
+| `opus-rs` | Git commit `9a0bf4246f8f3a912ec0694fa0e0cd383881c851` | BSD-3-Clause | https://github.com/restsend/opus-rs/pull/119 | Pure-Rust Opus packet decoding |
+| `fearless_simd` | =1.4.0 in lockfile | Apache-2.0 OR MIT | crates.io | Transitive of `opus-rs` |
+| `hound` | =3.5.1 | Apache-2.0 | https://github.com/ruuda/hound | Canonical PCM16 WAV writing |
+
+The dependency tree was checked with `cargo tree -p linchpin-stt --features webm
+-e normal,build --format '{p} {l}'`. Distribution approval remains pending.
 
 ## Model weights (caller-supplied, not bundled)
 
@@ -56,5 +44,4 @@ No further exception was required.
 | File | Provenance |
 |---|---|
 | `src/melfilters.bytes` | Whisper mel-filterbank table (80 bins), standard Whisper constants; sha256 `85818f156f7e189453901a515e4726d270d307f976e161cf9403e8caab405498`. Ported from `lawyerlabs/linchpin-client` PR #162 (`feat/capture-stt`), where it was generated from the Whisper mel filterbank definition. |
-
-The exact discard-padding check uses a local patch to `symphonia-format-mkv`. The existing licence exception covers the unmodified demux dependency.
+| `tests/fixtures/padded-tone.webm` | Synthetic 440 Hz, 100 ms mono sine generated with `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=48000:duration=0.1 -c:a libopus -frame_duration 20 padded-tone.webm`. SHA-256 `554bb4dfabf0ff989acc5a4eab0e30cc5248079b31508a0df4b45de9630eb17c`. |

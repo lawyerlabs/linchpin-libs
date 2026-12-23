@@ -40,7 +40,7 @@ fn resample_preserves_length_at_16k() {
 // env vars (never downloaded, never committed). Skipped otherwise.
 #[cfg(feature = "webm")]
 mod webm {
-    use linchpin_stt::webm::{DecodeError, DecodeLimits, DemuxEof, decode_webm_opus};
+    use linchpin_stt::webm::{DecodeError, DecodeLimits, decode_webm_opus};
 
     fn fixture() -> Vec<u8> {
         std::fs::read(concat!(
@@ -53,9 +53,6 @@ mod webm {
     #[test]
     fn decodes_chrome_fixture_to_mono_16k_wav() {
         let result = decode_webm_opus(&fixture(), &DecodeLimits::default()).unwrap();
-        // Known-good Chrome output ends without a clean cluster
-        // terminator; that EOF fact must not be treated as an error.
-        assert_eq!(result.demux_eof, DemuxEof::UnexpectedEofAfterPackets);
         let segments = &result.segments;
         assert_eq!(segments.len(), 1);
         let seg = &segments[0];
@@ -108,24 +105,22 @@ mod webm {
     }
 
     #[test]
-    fn missing_final_chunk_decodes_shorter_without_error() {
-        // missing-tail.webm (sha256 e40b8827f6cfd5324e8d2e62419dffcb4b904d86f7f2240f4b23076e8532e9b0)
-        // is the same Chrome recording with the final Stop chunk
-        // removed (chunks 00-04 only, 21124 bytes). It demuxes and
-        // decodes, yielding ~2.57 s instead of 2.94 s: demux EOF
-        // does not prove the final chunk was sent, so the caller
-        // must gate on transport acknowledgement before decoding.
-        let prefix = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/missing-tail.webm"
-        ))
-        .unwrap();
-        let result = decode_webm_opus(&prefix, &DecodeLimits::default()).unwrap();
-        let total: usize = result.segments.iter().map(|s| s.sample_count).sum();
-        assert!((40_000..46_000).contains(&total), "prefix total: {total}");
-        let complete = decode_webm_opus(&fixture(), &DecodeLimits::default()).unwrap();
-        let complete_total: usize = complete.segments.iter().map(|s| s.sample_count).sum();
-        assert!(total < complete_total);
+    fn rejects_fixture_cut_inside_a_webm_block() {
+        let prefix = include_bytes!("../fixtures/missing-tail.webm");
+        assert_eq!(
+            decode_webm_opus(prefix, &DecodeLimits::default()),
+            Err(DecodeError::DecodeFailed)
+        );
+    }
+
+    #[test]
+    fn trims_opus_pre_skip_and_discard_padding_before_resampling() {
+        // Synthetic 440 Hz, 100 ms tone encoded with FFmpeg/libopus, 20 ms packets.
+        // The padded packet is annotated with 648 source samples to discard.
+        let fixture = include_bytes!("../fixtures/padded-tone.webm");
+        let result = decode_webm_opus(fixture, &DecodeLimits::default()).unwrap();
+        assert_eq!(result.segments.len(), 1);
+        assert_eq!(result.segments[0].sample_count, 1_600);
     }
 
     #[test]

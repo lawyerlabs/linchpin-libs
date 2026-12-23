@@ -4,15 +4,9 @@
 //! concatenated in order). This module reports only facts about the
 //! supplied bytes; it does not know whether the final browser chunk
 //! was sent, and a demux EOF is not proof of transport completion.
-//! Chrome MediaRecorder streams normally end without a clean cluster
-//! terminator: the demuxer reports `UnexpectedEof` after the last
-//! packet (ffmpeg: "File ended prematurely"). That is accepted here
-//! as an EOF fact, because rejecting it would reject known-good
-//! Chrome output. A prefix missing its final chunk also demuxes and
-//! decodes, just with fewer samples. The caller must therefore
-//! confirm final upload count / acknowledgement before calling this
-//! function; this crate never infers delivery from EOF. No network
-//! access, no session lifecycle policy.
+//! Chrome can end an open-sized cluster at a packet boundary. A stream
+//! prefix ending at the same kind of boundary can decode successfully too.
+//! The caller must confirm the final upload independently of demuxing.
 //!
 //! Decoding is all-or-nothing: any demux or packet failure returns an
 //! error and no segments. Output is canonical mono 16 kHz PCM16 WAV,
@@ -24,10 +18,10 @@ use std::io::Cursor;
 
 use hound::{SampleFormat, WavSpec, WavWriter};
 use opus_rs::OpusDecoder;
-use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
-use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
-use symphonia::core::io::{MediaSourceStream, ReadOnlySource};
-use symphonia::default::formats::MkvReader;
+use webm_iterable::{
+    WebmIterator,
+    matroska_spec::{Block, Master, MatroskaSpec},
+};
 
 use crate::whisper::resample_to_16k;
 
@@ -52,23 +46,10 @@ impl Default for DecodeLimits {
     }
 }
 
-/// How the supplied bytes ended at the demuxer. This is a fact about
-/// the bytes given to this function only; neither variant confirms
-/// that the browser sent a final chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DemuxEof {
-    /// The demuxer reached a clean end of stream.
-    Clean,
-    /// The demuxer reported unexpected EOF after at least one packet
-    /// decoded. This is the normal Chrome MediaRecorder ending.
-    UnexpectedEofAfterPackets,
-}
-
-/// Result of a successful decode: the segments plus the demux EOF fact.
+/// Canonical WAV segments decoded from the supplied bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeResult {
     pub segments: Vec<DecodedSegment>,
-    pub demux_eof: DemuxEof,
 }
 
 /// One canonical mono 16 kHz PCM16 WAV segment.
@@ -131,7 +112,12 @@ struct OpusHead {
 fn parse_opus_head(extra: &[u8]) -> Result<OpusHead, DecodeError> {
     // OpusHead: magic(8) version(1) channels(1) pre_skip(2 LE)
     // input_rate(4 LE) gain(2) mapping_family(1)
-    if extra.len() < 19 || &extra[..8] != b"OpusHead" {
+    if extra.len() != 19
+        || &extra[..8] != b"OpusHead"
+        || extra[8] != 1
+        || extra[18] != 0
+        || extra[16..18] != [0, 0]
+    {
         return Err(DecodeError::InvalidOpusHead);
     }
     let channels = usize::from(extra[9]);
@@ -189,8 +175,7 @@ fn checked_interleaved_len(frames: usize, channels: usize, buffer_len: usize) ->
 }
 
 /// Decode an assembled WebM/Opus stream into mono 16 kHz PCM16 WAV segments.
-/// The returned [`DemuxEof`] describes only the supplied bytes; the
-/// caller must confirm transport completion separately.
+/// The caller must verify transport completion separately.
 pub fn decode_webm_opus(input: &[u8], limits: &DecodeLimits) -> Result<DecodeResult, DecodeError> {
     if limits.max_input_bytes == 0
         || limits.max_decoded_samples == 0
@@ -205,67 +190,107 @@ pub fn decode_webm_opus(input: &[u8], limits: &DecodeLimits) -> Result<DecodeRes
         return Err(DecodeError::InputTooLarge);
     }
 
-    let source = ReadOnlySource::new(Cursor::new(input.to_vec()));
-    let mss = MediaSourceStream::new(Box::new(source), Default::default());
-    let mut format = MkvReader::try_new(mss, FormatOptions::default())
-        .map_err(|_| DecodeError::InvalidContainer)?;
-
-    let (track_id, sample_rate, channels, pre_skip) = {
-        let track = format
-            .default_track(TrackType::Audio)
-            .ok_or(DecodeError::NoAudioTrack)?;
-        let params = track
-            .codec_params
-            .as_ref()
-            .and_then(|p| p.audio())
-            .ok_or(DecodeError::UnsupportedTrack)?;
-        if params.codec != CODEC_ID_OPUS {
-            return Err(DecodeError::UnsupportedCodec);
-        }
-        let sample_rate = params.sample_rate.ok_or(DecodeError::UnsupportedTrack)?;
-        if sample_rate != 48_000 {
-            return Err(DecodeError::UnsupportedTrack);
-        }
-        let head = parse_opus_head(
-            params
-                .extra_data
-                .as_deref()
-                .ok_or(DecodeError::InvalidOpusHead)?,
-        )?;
-        (track.id, sample_rate, head.channels, head.pre_skip)
+    use MatroskaSpec::{
+        BlockGroup, CodecID, CodecPrivate, ContentEncodings, DocType, SimpleBlock, TrackEntry,
+        TrackNumber, TrackType, Tracks,
     };
+    let mut tags = WebmIterator::new(
+        Cursor::new(input),
+        &[TrackEntry(Master::Start), BlockGroup(Master::Start)],
+    );
+    tags.set_max_allowable_tag_size(Some(input.len()));
+
+    let mut is_webm = false;
+    let mut audio_track = None;
+    for tag in tags.by_ref() {
+        match tag.map_err(|_| DecodeError::InvalidContainer)? {
+            DocType(kind) => is_webm = kind == "webm",
+            TrackEntry(Master::Full(fields))
+                if fields.iter().any(|field| matches!(field, TrackType(2))) =>
+            {
+                if audio_track.is_some()
+                    || fields
+                        .iter()
+                        .any(|field| matches!(field, ContentEncodings(_)))
+                {
+                    return Err(DecodeError::UnsupportedTrack);
+                }
+                if !fields
+                    .iter()
+                    .any(|field| matches!(field, CodecID(codec) if codec == "A_OPUS"))
+                {
+                    return Err(DecodeError::UnsupportedCodec);
+                }
+                let track = fields
+                    .iter()
+                    .find_map(|field| match field {
+                        TrackNumber(number) => Some(*number),
+                        _ => None,
+                    })
+                    .filter(|number| *number > 0)
+                    .ok_or(DecodeError::UnsupportedTrack)?;
+                let head = fields
+                    .iter()
+                    .find_map(|field| match field {
+                        CodecPrivate(bytes) => Some(bytes.as_slice()),
+                        _ => None,
+                    })
+                    .ok_or(DecodeError::InvalidOpusHead)?;
+                audio_track = Some((track, parse_opus_head(head)?));
+            }
+            Tracks(Master::End) => break,
+            _ => {}
+        }
+    }
+    if !is_webm {
+        return Err(DecodeError::InvalidContainer);
+    }
+    let (track_id, OpusHead { channels, pre_skip }) =
+        audio_track.ok_or(DecodeError::NoAudioTrack)?;
+    // Opus timestamps and pre-skip are in the 48 kHz clock, regardless of the input rate in OpusHead.
+    let sample_rate = 48_000u32;
     let mut decoder = OpusDecoder::new(sample_rate as i32, channels)
         .map_err(|_| DecodeError::UnsupportedTrack)?;
     let mut mono = Vec::new();
     let mut decoded_frames: usize = 0;
     let mut remaining_pre_skip = pre_skip;
-    let mut demux_eof = DemuxEof::Clean;
     // Opus packets carry at most 120 ms of 48 kHz audio per channel.
     let max_frames = 5_760;
     let mut buffer = vec![0.0f32; max_frames * channels];
-    loop {
-        let (packet, padding_ns) = match format.next_packet_with_discard_padding() {
-            Ok(Some(packet)) => packet,
-            Ok(None) => break,
-            // Chrome MediaRecorder streams normally end without a clean
-            // cluster terminator: the demuxer reports UnexpectedEof
-            // after the last packet (ffmpeg: "File ended prematurely").
-            // Record it as an EOF fact once packets have decoded; any
-            // other error, or EOF before the first packet, is fatal.
-            // This says nothing about whether the final chunk arrived.
-            Err(symphonia::core::errors::Error::IoError(ref e))
-                if decoded_frames > 0 && e.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                demux_eof = DemuxEof::UnexpectedEofAfterPackets;
-                break;
+    for tag in tags {
+        let tag = tag.map_err(|_| DecodeError::DecodeFailed)?;
+        let (bytes, padding_ns) = match &tag {
+            SimpleBlock(bytes) => (bytes.as_slice(), 0),
+            BlockGroup(Master::Full(fields)) => {
+                let mut block = None;
+                let mut padding = None;
+                for field in fields {
+                    match field {
+                        MatroskaSpec::Block(bytes) if block.is_none() => {
+                            block = Some(bytes.as_slice())
+                        }
+                        MatroskaSpec::DiscardPadding(ns) if padding.is_none() => {
+                            padding = Some(*ns)
+                        }
+                        MatroskaSpec::Block(_) | MatroskaSpec::DiscardPadding(_) => {
+                            return Err(DecodeError::InvalidContainer);
+                        }
+                        _ => {}
+                    }
+                }
+                (
+                    block.ok_or(DecodeError::InvalidContainer)?,
+                    padding.unwrap_or(0),
+                )
             }
-            Err(_) => return Err(DecodeError::DecodeFailed),
+            _ => continue,
         };
-        if packet.track_id != track_id || packet.data.is_empty() {
+        let packet = read_capture_block(bytes)?;
+        if packet.track != track_id {
             continue;
         }
         let frames = decoder
-            .decode(&packet.data, max_frames, &mut buffer)
+            .decode(packet.raw_frame_data(), max_frames, &mut buffer)
             .map_err(|_| DecodeError::DecodeFailed)?;
         decoded_frames = decoded_frames
             .checked_add(frames)
@@ -322,15 +347,47 @@ pub fn decode_webm_opus(input: &[u8], limits: &DecodeLimits) -> Result<DecodeRes
             .checked_add(chunk.len())
             .ok_or(DecodeError::DecodeFailed)?;
     }
-    Ok(DecodeResult {
-        segments,
-        demux_eof,
-    })
+    Ok(DecodeResult { segments })
+}
+
+fn read_capture_block(bytes: &[u8]) -> Result<Block<'_>, DecodeError> {
+    // The dependency indexes the timestamp and flags after reading the track VINT.
+    let first = *bytes.first().ok_or(DecodeError::InvalidContainer)?;
+    let track_bytes = first.leading_zeros() as usize + 1;
+    if track_bytes > 8 || bytes.len() <= track_bytes + 3 {
+        return Err(DecodeError::InvalidContainer);
+    }
+    let block = Block::try_from(bytes).map_err(|_| DecodeError::InvalidContainer)?;
+    // shortcut: Capture fixtures use one packet per block, qualify lacing before widening input.
+    if block.lacing.is_some() {
+        return Err(DecodeError::UnsupportedTrack);
+    }
+    Ok(block)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_block_checks_container_header_and_lacing() {
+        for truncated in [
+            &[][..],
+            &[0x81],
+            &[0x81, 0],
+            &[0x81, 0, 0],
+            &[0x81, 0, 0, 0],
+        ] {
+            assert_eq!(
+                read_capture_block(truncated).unwrap_err(),
+                DecodeError::InvalidContainer
+            );
+        }
+        assert_eq!(
+            read_capture_block(&[0x81, 0, 0, 0x02, 0]).unwrap_err(),
+            DecodeError::UnsupportedTrack
+        );
+    }
 
     #[test]
     fn rejects_empty_and_oversized_input() {
