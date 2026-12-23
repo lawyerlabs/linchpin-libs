@@ -4,7 +4,10 @@ use std::collections::BTreeSet;
 
 use serde::Deserialize;
 
-const MAX_MANIFEST_BYTES: usize = 32 * 1024;
+use crate::app::AppPlugin;
+
+pub(crate) const MAX_MANIFEST_BYTES: usize = 32 * 1024;
+pub(crate) const SCHEMA: u32 = 2;
 
 /// A parsed package contribution. It must still pass separate deployment policy checks.
 #[derive(Debug)]
@@ -23,6 +26,12 @@ struct Package {
     link_hosts: Vec<String>,
     pane: Vec<Control>,
     actions: Vec<Action>,
+}
+
+/// Only an app plugin has a `type`. Used to give its refusal a specific error.
+#[derive(Deserialize)]
+struct Kind {
+    r#type: String,
 }
 
 /// Declarative pane controls. No control can read the editor or submit on change.
@@ -100,6 +109,7 @@ pub enum App {
     Plugins,
     Sign,
     Share,
+    Draft,
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -193,8 +203,13 @@ fn hosts_valid(hosts: &[String]) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ManifestError {
     TooLarge,
-    InvalidFormat { line: usize, column: usize },
+    InvalidFormat {
+        line: usize,
+        column: usize,
+    },
     UnsupportedSchema,
+    /// An app plugin comes only with a signed Linchpin release, never through this reader.
+    AppPluginNotAllowed,
     InvalidField(&'static str),
 }
 
@@ -203,12 +218,16 @@ impl Manifest {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(ManifestError::TooLarge);
         }
-        let manifest: Package =
-            serde_json::from_slice(bytes).map_err(|error| ManifestError::InvalidFormat {
+        let manifest: Package = serde_json::from_slice(bytes).map_err(|error| {
+            if serde_json::from_slice::<Kind>(bytes).is_ok_and(|kind| kind.r#type == "app") {
+                return ManifestError::AppPluginNotAllowed;
+            }
+            ManifestError::InvalidFormat {
                 line: error.line(),
                 column: error.column(),
-            })?;
-        if manifest.schema != 2 {
+            }
+        })?;
+        if manifest.schema != SCHEMA {
             return Err(ManifestError::UnsupportedSchema);
         }
         manifest.validate()?;
@@ -219,7 +238,7 @@ impl Manifest {
 impl Package {
     fn validate(&self) -> Result<(), ManifestError> {
         use ManifestError::InvalidField;
-        if !identifier(&self.id) {
+        if !identifier(&self.id) || AppPlugin::from_package_id(&self.id).is_some() {
             return Err(InvalidField("id"));
         }
         if !identifier(&self.service) {
@@ -228,12 +247,7 @@ impl Package {
         if !label(&self.label) {
             return Err(InvalidField("label"));
         }
-        let parts: Vec<_> = self.version.split('.').collect();
-        if parts.len() != 3
-            || parts.iter().any(|part| {
-                part.parse::<u32>().is_err() || !part.bytes().all(|b| b.is_ascii_digit())
-            })
-        {
+        if !version(&self.version) {
             return Err(InvalidField("version"));
         }
         if self.apps.is_empty()
@@ -400,6 +414,14 @@ fn identifier(value: &str) -> bool {
         })
 }
 
-fn label(value: &str) -> bool {
+pub(crate) fn version(value: &str) -> bool {
+    let parts: Vec<_> = value.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| part.parse::<u32>().is_ok() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub(crate) fn label(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
 }

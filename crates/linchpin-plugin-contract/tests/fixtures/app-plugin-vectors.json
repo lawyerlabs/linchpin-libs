@@ -1,0 +1,104 @@
+{
+  "schema": 1,
+  "description": "Synthetic signed app plugin manifests. The signature is Ed25519 over the domain bytes, then the exact raw UTF-8 bytes. The key is for tests only; a production build must not trust it.",
+  "signature_domain": "linchpin-app-plugin-v1\u0000",
+  "public_key": "c58547f26e16758f6a80c22077713f53c5a00591a9d2b1972e464b3798b634fe",
+  "vectors": [
+    {
+      "name": "draft_valid",
+      "raw": "{\"schema\":2,\"type\":\"app\",\"id\":\"linchpin.draft\",\"version\":\"1.0.0\",\"label\":\"Draft\",\"app\":\"draft\"}",
+      "signature": "e7f32d860e078cb4ca91678fb89d3927d969d9bf21eb9e91c799f6e84c5f1884a60966d85115fcda471dac25433152f197aea2b093e55211e237be87493a8809",
+      "expected": "valid"
+    },
+    {
+      "name": "one_byte_changed",
+      "raw": "{\"schema\":2,\"type\":\"app\",\"id\":\"linchpin.draft\",\"version\":\"1.0.1\",\"label\":\"Draft\",\"app\":\"draft\"}",
+      "signature": "e7f32d860e078cb4ca91678fb89d3927d969d9bf21eb9e91c799f6e84c5f1884a60966d85115fcda471dac25433152f197aea2b093e55211e237be87493a8809",
+      "expected": "bad_signature"
+    },
+    {
+      "name": "trailing_space_added",
+      "raw": "{\"schema\":2,\"type\":\"app\",\"id\":\"linchpin.draft\",\"version\":\"1.0.0\",\"label\":\"Draft\",\"app\":\"draft\"} ",
+      "signature": "e7f32d860e078cb4ca91678fb89d3927d969d9bf21eb9e91c799f6e84c5f1884a60966d85115fcda471dac25433152f197aea2b093e55211e237be87493a8809",
+      "expected": "bad_signature"
+    },
+    {
+      "name": "other_key",
+      "raw": "{\"schema\":2,\"type\":\"app\",\"id\":\"linchpin.draft\",\"version\":\"1.0.0\",\"label\":\"Draft\",\"app\":\"draft\"}",
+      "signature": "6b793e6bd854ea8e77ff204ab6e2f41b8486a01dc755c60269d84091765b33731473c9412c71be8f54c4f30ff70fc1a4a99219b549177bfa43033e546dacbe07",
+      "expected": "bad_signature"
+    },
+    {
+      "name": "no_domain",
+      "raw": "{\"schema\":2,\"type\":\"app\",\"id\":\"linchpin.draft\",\"version\":\"1.0.0\",\"label\":\"Draft\",\"app\":\"draft\"}",
+      "signature": "83f25011150376c43779183758f092a26c17f5c756e0739bc497d6978aa3bef59b75623cf443d1abb56888f3a32c705b6f8b82342bba8aaa32816b6340cce00c",
+      "expected": "bad_signature"
+    },
+    {
+      "name": "release_domain",
+      "raw": "{\"schema\":2,\"type\":\"app\",\"id\":\"linchpin.draft\",\"version\":\"1.0.0\",\"label\":\"Draft\",\"app\":\"draft\"}",
+      "signature": "f13db35b0f4b2b9b084e4d52355a4e6d8a15916f9aeba53266d9e3af8b62b65bb86fc595992c5bff4b76e3bf494cbf0f65c37172c6717bbc03b858027e354d09",
+      "expected": "bad_signature"
+    },
+    {
+      "name": "catalogue_domain",
+      "raw": "{\"schema\":2,\"type\":\"app\",\"id\":\"linchpin.draft\",\"version\":\"1.0.0\",\"label\":\"Draft\",\"app\":\"draft\"}",
+      "signature": "b2ce1aaa41aef4cab959903a3a12e8e1c37c21f2a22ccbd2848c0e1f89666d93234996773305320bcf5c93b76e3ac5521393d647959f3f76080ec39fc5e86a07",
+      "expected": "bad_signature"
+    },
+    {
+      "name": "unknown_app",
+      "raw": "{\"schema\":2,\"type\":\"app\",\"id\":\"linchpin.billing\",\"version\":\"1.0.0\",\"label\":\"Draft\",\"app\":\"billing\"}",
+      "signature": "0c174dee1ffd0af2198671df570006a0a2a69e9d99037453ff99931dd41e3c106f28320c5fc12d1c1427f614b4c98f404a44386782e0186b7fd3fc9161a1a209",
+      "expected": "unknown_app"
+    },
+    {
+      "name": "id_of_another_package",
+      "raw": "{\"schema\":2,\"type\":\"app\",\"id\":\"firm.canlii\",\"version\":\"1.0.0\",\"label\":\"Draft\",\"app\":\"draft\"}",
+      "signature": "13ec52300f53dcd4bbc7294b66428dc174cdda9473e3931cc44175e9c7ae853ba5d998d5b8f6f59afabd79a00f5277b5fe8f3d4402985cfa6b8cf4885770440b",
+      "expected": "invalid_id"
+    },
+    {
+      "name": "other_type",
+      "raw": "{\"schema\":2,\"type\":\"external\",\"id\":\"linchpin.draft\",\"version\":\"1.0.0\",\"label\":\"Draft\",\"app\":\"draft\"}",
+      "signature": "ffcff7551924a48e38570562118578d691f1bcb0af9dbf18e1515956471a01872645a329592cf821cbfcf57163425d51f7f8d4e5294265136ac06a670e048306",
+      "expected": "invalid_type"
+    },
+    {
+      "name": "bad_version",
+      "raw": "{\"schema\":2,\"type\":\"app\",\"id\":\"linchpin.draft\",\"version\":\"1.0\",\"label\":\"Draft\",\"app\":\"draft\"}",
+      "signature": "7e36571968e4c504754f51dade6e439194947aa7c917e5c84d26d32c97e21113d772f7dd76230436d0660f2a1baf90a6e116599262960fd8250b5b2c8c056e03",
+      "expected": "invalid_version"
+    },
+    {
+      "name": "empty_label",
+      "raw": "{\"schema\":2,\"type\":\"app\",\"id\":\"linchpin.draft\",\"version\":\"1.0.0\",\"label\":\" \",\"app\":\"draft\"}",
+      "signature": "6dbc9630cc4fcf8b82e8c14f410e28c704e74fc37750216f9831c66318388795f795f838fe9edf1df1ce4545a009a2d3934c78e54cd3e534de599cb3bda62505",
+      "expected": "invalid_label"
+    },
+    {
+      "name": "schema_3",
+      "raw": "{\"schema\":3,\"type\":\"app\",\"id\":\"linchpin.draft\",\"version\":\"1.0.0\",\"label\":\"Draft\",\"app\":\"draft\"}",
+      "signature": "413dab39e3c3c5fa3bebd542424fafbd6b59a503dd54560adac7fa1517e0e287456489af045f3ef8090d3f18cdc1133e900ba36717963a15d5c555d9c1219800",
+      "expected": "unsupported_schema"
+    },
+    {
+      "name": "extra_field",
+      "raw": "{\"schema\":2,\"type\":\"app\",\"id\":\"linchpin.draft\",\"version\":\"1.0.0\",\"label\":\"Draft\",\"app\":\"draft\",\"link_hosts\":[\"example.com\"]}",
+      "signature": "4d22c01bfaa272bb202c675999edb76d7fe4d0befd19b3a84792b6d2f73d6dddfd419e204988858ef3cf9e30c90f65d10fafe470ce79e9c94eb0d20a4c7b1c0c",
+      "expected": "invalid_format"
+    },
+    {
+      "name": "missing_app",
+      "raw": "{\"schema\":2,\"type\":\"app\",\"id\":\"linchpin.draft\",\"version\":\"1.0.0\",\"label\":\"Draft\"}",
+      "signature": "fd06606dc6ceb710dbf501726105797b0219d9ddb54bb1f1b8ef1ae37604cace17f70e2e56f017c2ced70c3eeb71fd9f82066738da52e6f528e0f51b8d63fa07",
+      "expected": "invalid_format"
+    },
+    {
+      "name": "duplicate_app",
+      "raw": "{\"schema\":2,\"type\":\"app\",\"id\":\"linchpin.draft\",\"version\":\"1.0.0\",\"label\":\"Draft\",\"app\":\"draft\",\"app\":\"draft\"}",
+      "signature": "d2344fa1d2b7d6d29b865748c81e71f2943ed02d5036bb65f7ebed43af62b9c34ef44266e44137506155e811a78e1dc3ef06b62346b5c93c7eebcc616bcb5602",
+      "expected": "invalid_format"
+    }
+  ]
+}
