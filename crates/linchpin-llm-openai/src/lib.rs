@@ -1,26 +1,92 @@
 //! OpenAI-compatible provider for `linchpin-llm` (llama.cpp, Ollama, OpenAI).
 //!
-//! Loopback-only by default: the endpoint must be a literal loopback IP
-//! (`127.0.0.0/8` or `::1`) over plain HTTP, enforced at construction.
-//! Non-loopback endpoints require the explicit
-//! [`OpenAiClient::with_non_loopback_allowed`] opt-in. Redirects and proxies
-//! are disabled; timeouts are finite and the response body is capped.
+//! Two ways to reach a server:
+//!
+//! - [`OpenAiClient::new`]: plain HTTP to a literal loopback IP
+//!   (`127.0.0.0/8` or `::1`) only, with no API key.
+//! - [`OpenAiClient::with_https`]: verified HTTPS to a base URL that the
+//!   caller supplies, with an optional API key sent as a bearer token.
+//!
+//! There is no plain HTTP path to another computer. HTTPS trusts only the
+//! public Mozilla roots (`webpki-roots`), so a server with a private or
+//! self-signed certificate is refused. Verification cannot be turned off.
+//! Redirects and proxies are disabled; timeouts are finite and the response
+//! body is capped.
 
 #![forbid(unsafe_code)]
 
 use linchpin_llm::{ClientConfig, ClientError, Message, ProviderError, ProviderErrorKind};
+use std::fmt;
 use std::io::Read;
 use std::net::IpAddr;
 use std::ops::ControlFlow;
+use ureq::http::{HeaderValue, Uri};
+use ureq::tls::{RootCerts, TlsConfig};
 
 pub struct OpenAiClient {
     base_url: String,
     model: String,
+    authorization: Option<HeaderValue>,
     agent: ureq::Agent,
     config: ClientConfig,
 }
 
-fn validate_endpoint(endpoint: &str, allow_non_loopback: bool) -> Result<String, ClientError> {
+/// Why [`OpenAiClient::with_https`] refused its arguments. Carries no
+/// supplied text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointError {
+    /// The base URL, API key or model is not usable.
+    Invalid,
+    /// The base URL ends in `/v1`, which the client appends itself.
+    BaseUrlEndsInV1,
+}
+
+impl fmt::Display for EndpointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid => ClientError.fmt(f),
+            Self::BaseUrlEndsInV1 => f.write_str(
+                "base URL must not end in /v1: remove /v1, \
+                 the client appends /v1/chat/completions",
+            ),
+        }
+    }
+}
+impl std::error::Error for EndpointError {}
+
+/// Check an `https://` base URL and return it without trailing slashes.
+fn validate_https_base(base_url: &str) -> Result<String, EndpointError> {
+    if !base_url.starts_with("https://") || base_url.contains(['?', '#']) {
+        return Err(EndpointError::Invalid);
+    }
+    let uri: Uri = base_url.parse().map_err(|_| EndpointError::Invalid)?;
+    let authority = uri.authority().ok_or(EndpointError::Invalid)?;
+    if authority.as_str().contains('@') || authority.host().is_empty() {
+        return Err(EndpointError::Invalid);
+    }
+    // `Uri` accepts an empty or out-of-range port, so check it here.
+    match authority.as_str().strip_prefix(authority.host()) {
+        Some("") => {}
+        Some(port)
+            if port
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_some_and(|p| p != 0) => {}
+        _ => return Err(EndpointError::Invalid),
+    }
+    let path = uri.path().trim_end_matches('/');
+    if path
+        .rsplit('/')
+        .next()
+        .is_some_and(|last| last.eq_ignore_ascii_case("v1"))
+    {
+        return Err(EndpointError::BaseUrlEndsInV1);
+    }
+    Ok(format!("https://{authority}{path}"))
+}
+
+/// Check a plain HTTP endpoint: a literal loopback IP and no path.
+fn validate_loopback(endpoint: &str) -> Result<String, ClientError> {
     let rest = endpoint.strip_prefix("http://").ok_or(ClientError)?;
     if rest.is_empty() || rest.contains(['?', '#', '@']) {
         return Err(ClientError);
@@ -49,7 +115,7 @@ fn validate_endpoint(endpoint: &str, allow_non_loopback: bool) -> Result<String,
         }
     };
     let ip: IpAddr = host.parse().map_err(|_| ClientError)?;
-    if !ip.is_loopback() && !allow_non_loopback {
+    if !ip.is_loopback() {
         return Err(ClientError);
     }
     let port = match port {
@@ -71,44 +137,91 @@ fn validate_endpoint(endpoint: &str, allow_non_loopback: bool) -> Result<String,
 }
 
 impl OpenAiClient {
+    /// Plain HTTP to a server on this computer. The endpoint must be a
+    /// literal loopback IP with no path; no API key is sent.
     pub fn new(endpoint: &str, model: &str, config: ClientConfig) -> Result<Self, ClientError> {
-        Self::with_options(endpoint, model, config, false)
-    }
-
-    /// Non-loopback endpoints require this explicit opt-in; the default
-    /// constructor rejects them.
-    pub fn with_non_loopback_allowed(
-        endpoint: &str,
-        model: &str,
-        config: ClientConfig,
-    ) -> Result<Self, ClientError> {
-        Self::with_options(endpoint, model, config, true)
-    }
-
-    fn with_options(
-        endpoint: &str,
-        model: &str,
-        config: ClientConfig,
-        allow_non_loopback: bool,
-    ) -> Result<Self, ClientError> {
-        let base_url = validate_endpoint(endpoint, allow_non_loopback)?;
+        let base_url = validate_loopback(endpoint)?;
         if model.trim().is_empty() {
             return Err(ClientError);
         }
-        let agent = ureq::Agent::config_builder()
+        let agent_config = Self::agent_config(&config);
+        Ok(Self::build(base_url, model, None, config, agent_config))
+    }
+
+    /// Verified HTTPS to `base_url`, which may hold a path prefix. The client
+    /// appends `/v1/chat/completions`, so the URL must not end in `/v1`. It
+    /// must not hold user information, a query or a fragment. `api_key`, if
+    /// given, is sent as a bearer token.
+    ///
+    /// Only the public Mozilla roots are trusted: a server with a private or
+    /// self-signed certificate is refused.
+    pub fn with_https(
+        base_url: &str,
+        api_key: Option<&str>,
+        model: &str,
+        config: ClientConfig,
+    ) -> Result<Self, EndpointError> {
+        let tls = TlsConfig::builder().root_certs(RootCerts::WebPki).build();
+        Self::https_with_tls(base_url, api_key, model, config, tls)
+    }
+
+    /// Private so that only this crate's tests can choose other roots.
+    fn https_with_tls(
+        base_url: &str,
+        api_key: Option<&str>,
+        model: &str,
+        config: ClientConfig,
+        tls: TlsConfig,
+    ) -> Result<Self, EndpointError> {
+        let base_url = validate_https_base(base_url)?;
+        if model.trim().is_empty() {
+            return Err(EndpointError::Invalid);
+        }
+        let authorization = match api_key {
+            None => None,
+            Some(key) if key.trim().is_empty() => return Err(EndpointError::Invalid),
+            Some(key) => {
+                let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
+                    .map_err(|_| EndpointError::Invalid)?;
+                value.set_sensitive(true);
+                Some(value)
+            }
+        };
+        let agent_config = Self::agent_config(&config).https_only(true).tls_config(tls);
+        Ok(Self::build(
+            base_url,
+            model,
+            authorization,
+            config,
+            agent_config,
+        ))
+    }
+
+    fn agent_config(
+        config: &ClientConfig,
+    ) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+        ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
             .timeout_connect(Some(config.connect_timeout))
             .timeout_per_read(Some(config.read_timeout))
             .timeout_per_write(Some(config.read_timeout))
-            .build()
-            .new_agent();
-        Ok(Self {
+    }
+
+    fn build(
+        base_url: String,
+        model: &str,
+        authorization: Option<HeaderValue>,
+        config: ClientConfig,
+        agent_config: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
+    ) -> Self {
+        Self {
             base_url,
             model: model.to_owned(),
-            agent,
+            authorization,
+            agent: agent_config.build().new_agent(),
             config,
-        })
+        }
     }
 
     pub fn complete(
@@ -126,12 +239,20 @@ impl OpenAiClient {
             }).collect::<Vec<_>>(),
         });
         let url = format!("{}/v1/chat/completions", self.base_url);
-        let response = self
-            .agent
-            .post(&url)
-            .header("Accept", "text/event-stream")
-            .send_json(payload)
-            .map_err(map_ureq_error)?;
+        let mut request = self.agent.post(&url).header("Accept", "text/event-stream");
+        if let Some(authorization) = &self.authorization {
+            request = request.header("Authorization", authorization.clone());
+        }
+        let response = request.send_json(payload).map_err(|err| match err {
+            // A failed TLS handshake, such as a refused certificate, is
+            // reported as invalid data. No response arrived.
+            ureq::Error::Io(e)
+                if url.starts_with("https://") && e.kind() == std::io::ErrorKind::InvalidData =>
+            {
+                ProviderError::new(ProviderErrorKind::Unavailable)
+            }
+            err => map_ureq_error(err),
+        })?;
         if !(200..300).contains(&response.status().as_u16()) {
             return Err(ProviderError::new(ProviderErrorKind::Unavailable));
         }
@@ -252,3 +373,6 @@ fn map_ureq_error(err: ureq::Error) -> ProviderError {
         _ => ProviderError::new(ProviderErrorKind::Unavailable),
     }
 }
+
+#[cfg(test)]
+mod tls_tests;

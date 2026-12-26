@@ -5,9 +5,12 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-description = "OpenAI-compatible provider for linchpin-llm (llama.cpp, Ollama, OpenAI). Loopback-only by default."
+description = "OpenAI-compatible provider for linchpin-llm (llama.cpp, Ollama, OpenAI). Loopback over HTTP, or any host over verified HTTPS."
 
 [dependencies]
 linchpin-llm = { path = "../linchpin-llm" }
 serde_json.workspace = true
-ureq.workspace = true
+ureq = { workspace = true, features = ["rustls"] }
+
+[dev-dependencies]
+rustls.workspace = true

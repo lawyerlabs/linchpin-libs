@@ -1,5 +1,5 @@
 use linchpin_llm::{ClientConfig, Message as ChatMessage, ProviderErrorKind};
-use linchpin_llm_openai::OpenAiClient as LocalAiClient;
+use linchpin_llm_openai::{EndpointError, OpenAiClient as LocalAiClient};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::ops::ControlFlow;
@@ -264,4 +264,63 @@ fn connect_timeout_is_timeout() {
         "unexpected kind: {:?}",
         err.kind
     );
+}
+
+#[test]
+fn https_base_url_rules() {
+    let make = |u: &str| LocalAiClient::with_https(u, None, "m", ClientConfig::default());
+    for url in [
+        "https://example.invalid",
+        "https://example.invalid/",
+        "https://example.invalid:8443/openai",
+        "https://example.invalid/a/b/",
+        "https://192.0.2.1",
+        "https://127.0.0.1:8443",
+        "https://[2001:db8::1]:8443",
+    ] {
+        assert!(make(url).is_ok(), "refused {url}");
+    }
+    for url in [
+        "http://192.0.2.1",
+        "http://example.invalid",
+        "http://127.0.0.1:8080",
+        "example.invalid",
+        "https://",
+        "https:///openai",
+        "https://user@example.invalid",
+        "https://user:secret@example.invalid",
+        "https://example.invalid?key=1",
+        "https://example.invalid/openai#frag",
+        "https://example.invalid:0",
+        "https://example.invalid:",
+        "https://example.invalid:65536",
+        "https://exa mple.invalid",
+    ] {
+        assert_eq!(make(url).err(), Some(EndpointError::Invalid), "{url}");
+    }
+    for url in [
+        "https://example.invalid/v1",
+        "https://example.invalid/openai/v1/",
+        "https://example.invalid/V1//",
+    ] {
+        let err = make(url).err().unwrap();
+        assert_eq!(err, EndpointError::BaseUrlEndsInV1, "{url}");
+        assert!(err.to_string().contains("remove /v1"));
+    }
+}
+
+#[test]
+fn https_bad_key_or_model_is_rejected_without_echo() {
+    let url = "https://example.invalid";
+    for (key, model) in [
+        (Some(""), "m"),
+        (Some("  "), "m"),
+        (Some("sk-test\r\nX-Injected: 1"), "m"),
+        (Some("sk-test"), " "),
+    ] {
+        let err = LocalAiClient::with_https(url, key, model, ClientConfig::default())
+            .err()
+            .unwrap();
+        assert!(!format!("{err} {err:?}").contains("sk-test"));
+    }
 }
