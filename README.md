@@ -15,7 +15,7 @@ Shared Rust crates for Linchpin apps (`lawyerlabs/linchpin-client`).
 | [`linchpin-content-line`](crates/linchpin-content-line) | Syntax parser for iCalendar and vCard content lines. |
 | [`linchpin-guard`](crates/linchpin-guard) | Fail-closed pipeline that passes, rewrites or refuses AI requests before a model call. |
 | [`linchpin-llm`](crates/linchpin-llm) | Shared request, response and error types for LLM providers. |
-| [`linchpin-llm-openai`](crates/linchpin-llm-openai) | OpenAI-compatible client over plain HTTP. Loopback only, unless the caller opts out. |
+| [`linchpin-llm-openai`](crates/linchpin-llm-openai) | OpenAI-compatible client. Plain HTTP to loopback only; verified HTTPS, with an optional API key, to any host. |
 | [`linchpin-llm-openrouter`](crates/linchpin-llm-openrouter) | Cloud client for OpenRouter over HTTPS, with an API key. |
 | [`linchpin-mcp-access`](crates/linchpin-mcp-access) | Fail-closed decision core for MCP session admission. |
 | [`linchpin-mcp-client`](crates/mcp-client) | I/O-free core of an outbound MCP client. The app supplies the transport. |

@@ -45,6 +45,29 @@ The local, default-off Capture WebM candidate uses `webm-iterable` 0.7.1
 `crates/linchpin-stt/ATTRIBUTION.md` for the transitive dependencies and
 fixture provenance.
 
+The LLM provider crates (`linchpin-llm-openai` and `linchpin-llm-openrouter`)
+use these HTTP and TLS crates and `serde_json`:
+
+| Crate | Version | Licence | Source |
+|---|---|---|---|
+| `ureq` | 3.6.0 | MIT OR Apache-2.0 | https://github.com/algesten/ureq |
+| `ureq-proto` | 0.7.2 | MIT OR Apache-2.0 | https://github.com/algesten/ureq-proto |
+| `http` | 1.6.0 | MIT OR Apache-2.0 | https://github.com/hyperium/http |
+| `httparse` | 1.10.1 | MIT OR Apache-2.0 | https://github.com/seanmonstar/httparse |
+| `serde_json` | 1.0.157 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
+| `rustls` | 0.23.49 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls |
+| `rustls-pki-types` | 1.16.0 | MIT OR Apache-2.0 | https://github.com/rustls/pki-types |
+| `rustls-webpki` | 0.103.17 | ISC | https://github.com/rustls/webpki |
+| `webpki-roots` | 1.0.12 | CDLA-Permissive-2.0 | https://github.com/rustls/webpki-roots |
+| `aws-lc-rs` | 1.20.0 | ISC AND (Apache-2.0 OR ISC) | https://github.com/aws/aws-lc-rs |
+| `aws-lc-sys` | 0.48.0 | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | https://github.com/aws/aws-lc-rs |
+| `untrusted` | 0.9.0 | ISC | https://github.com/briansmith/untrusted |
+| `subtle` | 2.6.1 | BSD-3-Clause | https://github.com/dalek-cryptography/subtle |
+| `zeroize` | 1.9.2 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |
+
+ISC, MIT-0 and CDLA-Permissive-2.0 are permissive licences. They are not in the
+allowlisted set that `crates/doc-convert/ATTRIBUTION.md` names.
+
 ## OCR models
 
 OCR models are **not** distributed with this repository. When OCR is used, the

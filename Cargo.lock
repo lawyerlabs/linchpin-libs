@@ -1769,6 +1769,7 @@ name = "linchpin-llm-openai"
 version = "0.1.0"
 dependencies = [
  "linchpin-llm",
+ "rustls",
  "serde_json",
  "ureq",
 ]
