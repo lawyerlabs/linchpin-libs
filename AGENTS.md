@@ -38,7 +38,8 @@ the PR.
 7. A crate reports facts only: provenance, confidence and dropped-content
    notes. Wording, labels and policy (for example "unredacted" or
    "approximate") belong to the consuming app, never to this repo.
-8. No network access, except to loopback. A crate MUST NOT fetch,
+8. No network access, except to loopback and through the two LLM
+   provider paths named below. A crate MUST NOT fetch,
    download or phone home at build or run time; models and other data
    are supplied by the caller as file paths or bytes. Never bundle
    models or real documents in Git. Fixtures MUST be synthetic.
@@ -51,6 +52,21 @@ the PR.
    - set finite connect and read timeouts;
    - never put request or response content, or provider error text,
      in logs or error messages.
+   Exception (owner decision, 2026-12-26): two LLM provider paths MAY
+   send requests off the machine. They are the `linchpin-llm-openrouter`
+   crate and `OpenAiClient::with_non_loopback_allowed` in
+   `linchpin-llm-openai`. The caller chooses the crate or constructor on
+   purpose. These paths send only when the caller calls `complete`.
+   `OpenAiClient::new` and every other crate keep the loopback rule.
+   Both paths MUST ignore proxy settings, refuse redirects, set finite
+   timeouts, cap the response body and keep keys, hosts, content and
+   provider error text out of errors and logs. In addition:
+   - OpenRouter sends only to `https://openrouter.ai/api/v1`. It refuses
+     an empty API key or model.
+   - WARNING: the non-loopback OpenAI option uses plain HTTP and sends no
+     API key. Traffic is not encrypted or authenticated. The option still
+     accepts only a literal IP address.
+
    Tests MUST use a local mock server, never a real model or a remote
    host.
 9. Do not read GPL, LGPL or AGPL source. Dependencies whose licences are
