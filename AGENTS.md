@@ -74,7 +74,8 @@ the PR.
    host.
 9. Do not read GPL, LGPL or AGPL source. Dependencies whose licences are
    not on the allowlist MUST NOT be added; record every new dependency
-   in `ATTRIBUTION.md` and `NOTICE` before merging it.
+   in `ATTRIBUTION.md` and `NOTICE` before merging it. The allowlist is in
+   [`crates/doc-convert/ATTRIBUTION.md`](crates/doc-convert/ATTRIBUTION.md).
 
 ## Tests and checks
 
