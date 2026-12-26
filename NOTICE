@@ -10,9 +10,10 @@ at your option.
 This workspace links third-party Rust crates. The full list, with version,
 licence and source URL for each, is kept in
 [`crates/doc-convert/ATTRIBUTION.md`](crates/doc-convert/ATTRIBUTION.md).
-Every crate in that list is under a permissive licence (MIT, Apache-2.0, BSD,
-Zlib, 0BSD, Unlicense or CC0-1.0, or a compound expression combining only
-these). No GPL, LGPL or AGPL crate is used.
+Every crate in that list is under a permissive licence. That file also holds
+the allowlist for this repository: MIT, Apache-2.0, BSD-2-Clause,
+BSD-3-Clause, Zlib, 0BSD, Unlicense, CC0-1.0, BSD-3-Clause-clear, ISC and
+CDLA-Permissive-2.0. No GPL, LGPL or AGPL crate is used.
 
 Direct dependencies of `doc-convert`:
 
@@ -65,8 +66,10 @@ use these HTTP and TLS crates and `serde_json`:
 | `subtle` | 2.6.1 | BSD-3-Clause | https://github.com/dalek-cryptography/subtle |
 | `zeroize` | 1.9.2 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |
 
-ISC, MIT-0 and CDLA-Permissive-2.0 are permissive licences. They are not in the
-allowlisted set that `crates/doc-convert/ATTRIBUTION.md` names.
+ISC and CDLA-Permissive-2.0 are on the allowlist (owner decision, 2026-12-26),
+because these HTTPS libraries use them. MIT-0 is not on the allowlist. It
+appears only as one choice in an OR expression, and this project uses another,
+approved choice there.
 
 ## OCR models
 
