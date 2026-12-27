@@ -1,6 +1,6 @@
 use linchpin_plugin_contract::{
     Manifest, ResultKind,
-    wire::{Response, WireResult, parse_request, parse_response},
+    wire::{Response, WireError, WireResult, parse_request, parse_response},
 };
 use serde_json::Value;
 
@@ -41,12 +41,7 @@ fn approved_wire_vectors() {
             vector["request_raw"].as_str().unwrap().as_bytes(),
             vector["response_raw"].as_str().unwrap().as_bytes(),
         );
-        assert_eq!(
-            result.is_ok(),
-            vector["expected"] == "valid",
-            "{}: {result:?}",
-            vector["name"]
-        );
+        assert_wire_result(vector, &result);
         if vector["expected_link"] == "suppressed" {
             let Response::Success(WireResult::Card { sections, .. }) = result.unwrap() else {
                 panic!("expected a card");
@@ -73,11 +68,43 @@ fn approved_wire_vectors() {
             b' ',
         );
         let result = check(base, &request, &response);
-        assert_eq!(
-            result.is_ok(),
-            probe["expected"] == "valid",
-            "{}: {result:?}",
-            probe["name"]
-        );
+        assert_wire_result(probe, &result);
     }
+}
+
+fn assert_wire_result(vector: &Value, result: &Result<Response, WireError>) {
+    use WireError::*;
+    let matches = match vector["reason"].as_str() {
+        None => vector["expected"] == "valid" && result.is_ok(),
+        // The legacy response also has undeclared members, so envelope decoding fails first.
+        Some("unsupported_wire_version")
+            if vector["name"] == "malformed_legacy_canlii_provenance_data_invalid" =>
+        {
+            matches!(result, Err(InvalidFormat { .. }))
+        }
+        Some("unsupported_wire_version") => matches!(result, Err(UnsupportedVersion)),
+        Some("undeclared_input" | "missing_input") => matches!(result, Err(InvalidInputs)),
+        Some("status_code_mismatch") => matches!(result, Err(StatusMismatch)),
+        Some("source_operation_mismatch") => matches!(result, Err(InvalidSource)),
+        Some("request_exceeds_64_kib" | "response_exceeds_64_kib") => {
+            matches!(result, Err(TooLarge))
+        }
+        Some(
+            "request_extra_member"
+            | "duplicate_key"
+            | "response_extra_member"
+            | "unknown_error_code"
+            | "unknown_card_key"
+            | "missing_source"
+            | "unknown_field"
+            | "missing_section_field"
+            | "missing_item_text",
+        ) => matches!(result, Err(InvalidFormat { .. })),
+        reason => panic!("unrecognised wire vector reason: {reason:?}"),
+    };
+    assert!(
+        matches,
+        "{}: expected {}, got {result:?}",
+        vector["name"], vector["reason"]
+    );
 }
