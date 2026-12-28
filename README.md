@@ -2,10 +2,27 @@
 
 Shared Rust crates for Linchpin apps (`lawyerlabs/linchpin-client`).
 
-- Holds reusable code only: parsers, codecs, protocols, widgets. App-specific policy stays in the app.
+- Holds reusable code only: parsers, protocols, contracts and model clients. App-specific policy stays in the app.
 - Crates live in `crates/<name>` and inherit `version`, `edition`, `license` and `repository` from the workspace.
-- Depends on `storytold/craft-libs` like any consumer. This repo is not a fork and does not patch upstream.
 - Apps pin this repo at one `rev` merged on `main`. A `rev` move is its own PR.
+
+## Crates
+
+| Crate | Purpose |
+|---|---|
+| [`csv-record`](crates/csv-record) | Strict, bounded CSV parser that returns physical line ranges. |
+| [`doc-convert`](crates/doc-convert) | Offline PDF and DOCX to Markdown conversion, with layout regions. OCR is an optional feature. |
+| [`linchpin-content-line`](crates/linchpin-content-line) | Syntax parser for iCalendar and vCard content lines. |
+| [`linchpin-guard`](crates/linchpin-guard) | Fail-closed pipeline that passes, rewrites or refuses AI requests before a model call. |
+| [`linchpin-llm`](crates/linchpin-llm) | Shared request, response and error types for LLM providers. |
+| [`linchpin-llm-openai`](crates/linchpin-llm-openai) | OpenAI-compatible client. Plain HTTP to loopback only; verified HTTPS, with an optional API key, to any host. |
+| [`linchpin-llm-openrouter`](crates/linchpin-llm-openrouter) | Cloud client for OpenRouter over HTTPS, with an API key. |
+| [`linchpin-mcp-access`](crates/linchpin-mcp-access) | Fail-closed decision core for MCP session admission. |
+| [`linchpin-mcp-client`](crates/mcp-client) | I/O-free core of an outbound MCP client. The app supplies the transport. |
+| [`linchpin-plugin-contract`](crates/linchpin-plugin-contract) | Shared manifest, digest and wire types for External Plugins. |
+| [`linchpin-stt`](crates/linchpin-stt) | Local batch transcription. Both model backends are optional features. |
+| [`msg-evidence`](crates/msg-evidence) | Experimental, bounded inventory of `.msg` files. |
+| [`xlsx-cells`](crates/xlsx-cells) | Bounded XLSX cell reader. It does not extract a complete workbook. |
 
 ## Licence
 

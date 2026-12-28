@@ -10,9 +10,10 @@ at your option.
 This workspace links third-party Rust crates. The full list, with version,
 licence and source URL for each, is kept in
 [`crates/doc-convert/ATTRIBUTION.md`](crates/doc-convert/ATTRIBUTION.md).
-Every crate in that list is under a permissive licence (MIT, Apache-2.0, BSD,
-Zlib, 0BSD, Unlicense or CC0-1.0, or a compound expression combining only
-these). No GPL, LGPL or AGPL crate is used.
+Every crate in that list is under a permissive licence. That file also holds
+the allowlist for this repository: MIT, Apache-2.0, BSD-2-Clause,
+BSD-3-Clause, Zlib, 0BSD, Unlicense, CC0-1.0, BSD-3-Clause-clear, ISC and
+CDLA-Permissive-2.0. No GPL, LGPL or AGPL crate is used.
 
 Direct dependencies of `doc-convert`:
 
@@ -44,6 +45,31 @@ The local, default-off Capture WebM candidate uses `webm-iterable` 0.7.1
 (BSD-3-Clause), and `hound` 3.5.1 (Apache-2.0). See
 `crates/linchpin-stt/ATTRIBUTION.md` for the transitive dependencies and
 fixture provenance.
+
+The LLM provider crates (`linchpin-llm-openai` and `linchpin-llm-openrouter`)
+use these HTTP and TLS crates and `serde_json`:
+
+| Crate | Version | Licence | Source |
+|---|---|---|---|
+| `ureq` | 3.6.0 | MIT OR Apache-2.0 | https://github.com/algesten/ureq |
+| `ureq-proto` | 0.7.2 | MIT OR Apache-2.0 | https://github.com/algesten/ureq-proto |
+| `http` | 1.6.0 | MIT OR Apache-2.0 | https://github.com/hyperium/http |
+| `httparse` | 1.10.1 | MIT OR Apache-2.0 | https://github.com/seanmonstar/httparse |
+| `serde_json` | 1.0.157 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
+| `rustls` | 0.23.49 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls |
+| `rustls-pki-types` | 1.16.0 | MIT OR Apache-2.0 | https://github.com/rustls/pki-types |
+| `rustls-webpki` | 0.103.17 | ISC | https://github.com/rustls/webpki |
+| `webpki-roots` | 1.0.12 | CDLA-Permissive-2.0 | https://github.com/rustls/webpki-roots |
+| `aws-lc-rs` | 1.20.0 | ISC AND (Apache-2.0 OR ISC) | https://github.com/aws/aws-lc-rs |
+| `aws-lc-sys` | 0.48.0 | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | https://github.com/aws/aws-lc-rs |
+| `untrusted` | 0.9.0 | ISC | https://github.com/briansmith/untrusted |
+| `subtle` | 2.6.1 | BSD-3-Clause | https://github.com/dalek-cryptography/subtle |
+| `zeroize` | 1.9.2 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |
+
+ISC and CDLA-Permissive-2.0 are on the allowlist (owner decision, 2026-12-26),
+because these HTTPS libraries use them. MIT-0 is not on the allowlist. It
+appears only as one choice in an OR expression, and this project uses another,
+approved choice there.
 
 ## OCR models
 

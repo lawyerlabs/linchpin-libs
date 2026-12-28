@@ -27,10 +27,14 @@ cargo tree -p doc-convert --features ocr -e normal \
 ```
 
 Every entry resolves to a permissive licence; the allowlisted set is
-MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, Zlib, 0BSD, Unlicense, CC0-1.0
-and BSD-3-Clause-clear; the few compound expressions below combine only these
+MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, Zlib, 0BSD, Unlicense, CC0-1.0,
+BSD-3-Clause-clear, ISC and CDLA-Permissive-2.0; the few compound expressions below combine only these
 (for example `(MIT OR Apache-2.0) AND Unicode-3.0`). No GPL, LGPL or AGPL
 crate appears in the tree.
+
+This is the allowlist for the whole repository (AGENTS.md rule 9). Owner
+decision, 2026-12-26: ISC and CDLA-Permissive-2.0 are on the allowlist,
+because the HTTPS libraries of the two LLM provider crates use them.
 
 | Crate | Version | Licence | Source |
 |---|---|---|---|
