@@ -19,8 +19,8 @@ mod pdf;
 
 pub use docx::docx_limits;
 #[cfg(feature = "ocr")]
-pub use ocr::{MIN_OCR_PIXEL_AREA, OcrConfig, convert_with_ocr};
-pub use pdf::pdf_options;
+pub use ocr::{OcrConfig, convert_with_ocr};
+pub use pdf::{MIN_OCR_PIXEL_AREA, pdf_options};
 
 use std::fmt;
 
@@ -38,9 +38,11 @@ pub enum Kind {
 pub enum Provenance {
     /// Extracted from the document's native text layer.
     NativeText,
-    /// Recognised by OCR (L2 only).
+    /// Recognised by OCR (L2 only). A page with this value can also hold
+    /// native regions, such as a stamp typed on a scan.
     Ocr,
-    /// Extraction fell back after OCR produced nothing (L2 only).
+    /// The page needs OCR, but OCR produced nothing or could not run (L2
+    /// only). `Conversion::dropped` holds the reason.
     Fallback,
 }
 
@@ -76,10 +78,13 @@ pub struct Page {
     pub regions: Vec<Region>,
     pub provenance: Provenance,
     pub confidence: Option<f32>,
+    /// This page's part of [`Conversion::markdown`]; empty when no text
+    /// was read. A caller can use it to mark an unread page in its place.
+    pub markdown: String,
 }
 
-/// A fact about content that was not converted (empty page, dropped
-/// region). Never hidden: callers surface these to the user.
+/// A fact about content that was not converted (empty page, unread image,
+/// deleted text). Never hidden: callers surface these to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
     pub page: Option<usize>,
@@ -91,6 +96,8 @@ pub struct Note {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conversion {
     pub kind: Kind,
+    /// The [`Page::markdown`] of every page with text, in page order. A page
+    /// without text leaves no trace here: read [`Conversion::dropped`].
     pub markdown: String,
     pub pages: Vec<Page>,
     pub dropped: Vec<Note>,
@@ -118,6 +125,8 @@ pub enum ConvertError {
     /// The input is a known kind we cannot convert yet, or has no
     /// extractable text. `reason` is plain-language and safe to show.
     Unsupported { reason: String },
+    /// The document is encrypted and does not open without a password.
+    PasswordRequired,
     /// An input, page or output bound was exceeded.
     LimitExceeded { what: String },
     /// The bytes are not a well-formed document of the detected kind.
@@ -130,6 +139,7 @@ impl fmt::Display for ConvertError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupported { reason } => write!(f, "unsupported: {reason}"),
+            Self::PasswordRequired => write!(f, "the document needs a password"),
             Self::LimitExceeded { what } => write!(f, "limit exceeded: {what}"),
             Self::Malformed(msg) => write!(f, "malformed input: {msg}"),
             Self::Engine(msg) => write!(f, "conversion engine error: {msg}"),

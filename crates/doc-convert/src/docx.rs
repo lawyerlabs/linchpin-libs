@@ -12,7 +12,7 @@ use office_oxide::limits::Limits;
 use office_oxide::options::{OnIncomplete, ParseOptions};
 use office_oxide::{Document, DocumentFormat};
 
-use crate::{Conversion, ConvertError, Kind, Options, Page, Provenance};
+use crate::{Conversion, ConvertError, Kind, Note, Options, Page, Provenance};
 
 /// Fixed DOCX policy for untrusted input, tightened from
 /// `Limits::strict()` (an eighth of `office_oxide`'s defaults). A
@@ -39,25 +39,36 @@ fn parse_options() -> ParseOptions {
     options
 }
 
+fn markdown(input: &[u8], options: &ParseOptions) -> Result<String, ConvertError> {
+    Document::from_reader_with(Cursor::new(input.to_vec()), DocumentFormat::Docx, options)
+        .map(|doc| doc.to_markdown())
+        .map_err(|e| ConvertError::Engine(e.to_string()))
+}
+
 pub fn convert_docx(input: &[u8], opts: &Options) -> Result<Conversion, ConvertError> {
     let _ = opts; // DOCX bounds come from DOCX_LIMITS; input size checked by caller.
-    let doc = Document::from_reader_with(
-        Cursor::new(input.to_vec()),
-        DocumentFormat::Docx,
-        &parse_options(),
-    )
-    .map_err(|e| ConvertError::Engine(e.to_string()))?;
-
-    let markdown = doc.to_markdown();
+    let markdown = markdown(input, &parse_options())?;
     if markdown.trim().is_empty() {
         return Err(ConvertError::Unsupported {
             reason: "DOCX has no extractable text".to_owned(),
         });
     }
 
+    // Tracked deletions are not in the text. Read the file again with them
+    // to find out if there are any: a caller must not lose them silently.
+    let mut with_deleted = parse_options();
+    with_deleted.include_deleted_text = true;
+    let mut dropped = Vec::new();
+    if self::markdown(input, &with_deleted)? != markdown {
+        dropped.push(Note {
+            page: None,
+            message: "text marked as deleted by tracked changes was left out".to_owned(),
+        });
+    }
+
     Ok(Conversion {
         kind: Kind::Docx,
-        markdown,
+        markdown: markdown.clone(),
         pages: vec![Page {
             index: 0,
             width: None,
@@ -65,7 +76,8 @@ pub fn convert_docx(input: &[u8], opts: &Options) -> Result<Conversion, ConvertE
             regions: Vec::new(),
             provenance: Provenance::NativeText,
             confidence: None,
+            markdown,
         }],
-        dropped: Vec::new(),
+        dropped,
     })
 }

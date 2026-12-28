@@ -86,10 +86,11 @@ def render_logo():
     return img
 
 
-def write_pdf(path, images_with_matrices, page_w, page_h):
+def write_pdf(path, images_with_matrices, page_w, page_h, stamp=None):
     """Write a one-page PDF drawing each image at (x, y, w, h) in points.
 
     `images_with_matrices` is a list of (jpeg_bytes, w, h, x, y, w_pts, h_pts).
+    `stamp` is typed text, as (x, y, size, text), drawn over the images.
     """
     objs = []
     objs.append(b"<< /Type /Catalog /Pages 2 0 R >>")
@@ -100,7 +101,10 @@ def write_pdf(path, images_with_matrices, page_w, page_h):
         name = f"Im{i}"
         xobj_names.append(name)
         content.append(f"q {wp:.2f} 0 0 {hp:.2f} {x:.2f} {y:.2f} cm /{name} Do Q")
-    res = "<< /XObject << " + " ".join(f"/{n} {4 + i} 0 R" for i, n in enumerate(xobj_names)) + " >> >>"
+    res = "<< /XObject << " + " ".join(f"/{n} {4 + i} 0 R" for i, n in enumerate(xobj_names)) + " >> "
+    res += "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>"
+    if stamp:
+        content.append("BT /F1 {2} Tf {0} {1} Td ({3}) Tj ET".format(*stamp))
     objs.append(
         (
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.2f} {page_h:.2f}] "
@@ -175,6 +179,16 @@ def main():
         ],
         PAGE_W,
         PAGE_H,
+    )
+
+    # 5. The same scan with a Bates number typed at the foot. The typed text
+    #    must not hide the scan.
+    write_pdf(
+        os.path.join(OUT, "stamped.pdf"),
+        [(jpeg(scan), PAGE_W, PAGE_H, 0, 0, PAGE_W, PAGE_H)],
+        PAGE_W,
+        PAGE_H,
+        stamp=(1000, 40, 18, "ABC000123"),
     )
 
     print("wrote:", ", ".join(sorted(os.listdir(OUT))))

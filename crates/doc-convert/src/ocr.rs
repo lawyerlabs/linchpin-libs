@@ -2,15 +2,16 @@
 //!
 //! The caller supplies the detection, recognition and dictionary model
 //! files as paths; this crate never downloads anything and never bundles
-//! models. For a scanned PDF every embedded image on a page with no text
-//! layer is OCR'd individually, because `pdf_oxide`'s page-level helper
-//! only reads the largest image and returns nothing on multi-tile pages.
-//! A page that has a native text layer is never OCR'd.
+//! models. For a scanned PDF every embedded image on the page is OCR'd
+//! individually, because `pdf_oxide`'s page-level helper only reads the
+//! largest image and returns nothing on multi-tile pages. A page with a
+//! native text layer is OCR'd only when it also holds a large image that
+//! the layer does not cover, such as a scan with a typed Bates number.
 //!
 //! Provenance is recorded per page ([`Provenance::NativeText`],
 //! [`Provenance::Ocr`] or [`Provenance::Fallback`]) and confidence per
-//! region where the recognizer reports it. Markdown for an OCR page is
-//! built from that page's OCR text, not from `pdf_oxide`'s layout pass.
+//! region where the recognizer reports it. Markdown for a scan is built
+//! from its OCR text, not from `pdf_oxide`'s layout pass.
 
 use std::path::{Path, PathBuf};
 
@@ -18,19 +19,13 @@ use pdf_oxide::PdfDocument;
 use pdf_oxide::geometry::Rect;
 use pdf_oxide::ocr::{OcrConfig as EngineConfig, OcrEngine};
 
-use crate::pdf;
+use crate::pdf::{self, MIN_OCR_PIXEL_AREA};
 use crate::{Bbox, Conversion, ConvertError, Kind, Note, Options, Page, Provenance, Region};
 
-/// Minimum embedded-image area, in pixels, before a scanned PDF's image
-/// is OCR'd. Smaller images are decorative (logos, rules, stamps) and
-/// only add noise and cost. Named so the threshold is testable and
-/// auditable.
-pub const MIN_OCR_PIXEL_AREA: u64 = 100_000;
-
 /// Caller-supplied OCR model paths. All three are required before any
-/// OCR runs; [`OcrConfig::default`] sets none of them, and a conversion
-/// that needs OCR then fails with [`ConvertError::Unsupported`] rather
-/// than reaching the network.
+/// OCR runs; [`OcrConfig::default`] sets none of them. A PDF page that
+/// needs OCR then gets a dropped note, and a document without any other
+/// text fails with [`ConvertError::Unsupported`]. The network is never used.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OcrConfig {
     /// Text-detection (det) model, e.g. `ch_PP-OCRv3_det.onnx`.
@@ -43,8 +38,8 @@ pub struct OcrConfig {
 
 /// Convert one document with OCR available.
 ///
-/// Same contract as [`crate::convert`], but pages without a text layer
-/// and PNG/JPEG input are passed through OCR using the paths in `ocr`.
+/// Same contract as [`crate::convert`], but scanned pages and PNG/JPEG
+/// input are passed through OCR using the paths in `ocr`.
 /// DOCX ignores the OCR configuration (it always has a text layer).
 pub fn convert_with_ocr(
     input: &[u8],
@@ -86,101 +81,153 @@ fn skip_image(width: u32, height: u32) -> bool {
 }
 
 fn convert_pdf(input: &[u8], opts: &Options, ocr: &OcrConfig) -> Result<Conversion, ConvertError> {
-    let doc = PdfDocument::from_bytes(input.to_vec()).map_err(engine_err)?;
-    let page_count = doc.page_count().map_err(engine_err)?;
-    if page_count > opts.max_pages {
-        return Err(ConvertError::LimitExceeded {
-            what: format!("{page_count} pages exceeds max_pages {}", opts.max_pages),
-        });
-    }
-    if page_count == 0 {
-        return Err(ConvertError::Unsupported {
-            reason: "PDF has no pages".to_owned(),
-        });
-    }
-
-    let mut engine: Option<OcrEngine> = None;
-    let mut markdown_pages: Vec<String> = Vec::with_capacity(page_count);
+    let (doc, page_count) = pdf::open(input, opts)?;
+    // The engine, or the reason why there is none (a model path is not set).
+    let mut engine: Option<Result<OcrEngine, String>> = None;
     let mut pages: Vec<Page> = Vec::with_capacity(page_count);
     let mut dropped: Vec<Note> = Vec::new();
-    let mut any_text = false;
 
     for index in 0..page_count {
-        if has_native_text(&doc, index)? {
-            let (page, markdown) = pdf::native_page(&doc, index)?;
-            if markdown.trim().is_empty() && page.regions.is_empty() {
-                dropped.push(Note {
-                    page: Some(index),
-                    message: "page has no extractable text layer".to_owned(),
-                });
-            } else {
-                any_text = true;
-            }
-            if !markdown.trim().is_empty() {
-                markdown_pages.push(markdown);
-            }
+        let mut note = |message: String| {
+            dropped.push(Note {
+                page: Some(index),
+                message,
+            });
+        };
+        let mut page = pdf::native_page(&doc, index)?;
+        let has_text = pdf::has_text(&page);
+        let needs_ocr = if has_text {
+            pdf::has_unread_images(&doc, &page).unwrap_or_else(|e| {
+                note(format!("images on the page could not be checked: {e}"));
+                false
+            })
+        } else {
+            true
+        };
+        if !needs_ocr {
             pages.push(page);
             continue;
         }
 
         if engine.is_none() {
-            engine = Some(build_engine(ocr)?);
-        }
-        let engine = engine
-            .as_ref()
-            .ok_or_else(|| ConvertError::Engine("OCR engine was not initialised".to_owned()))?;
-        let (page, markdown, skipped) = ocr_page(&doc, index, engine)?;
-
-        if skipped > 0 {
-            dropped.push(Note {
-                page: Some(index),
-                message: format!(
-                    "skipped {skipped} image(s) below the OCR minimum area ({MIN_OCR_PIXEL_AREA} px)"
-                ),
+            engine = Some(match build_engine(ocr) {
+                Ok(engine) => Ok(engine),
+                Err(ConvertError::Unsupported { reason }) => Err(reason),
+                Err(e) => return Err(e),
             });
         }
-        if markdown.trim().is_empty() {
-            dropped.push(Note {
-                page: Some(index),
-                message: "page produced no OCR text".to_owned(),
-            });
-        } else {
-            any_text = true;
-            markdown_pages.push(markdown);
+        let scan = match &engine {
+            Some(Ok(engine)) => ocr_page(&doc, index, engine),
+            Some(Err(reason)) => Err(ConvertError::Unsupported {
+                reason: reason.clone(),
+            }),
+            None => Err(engine_err("OCR engine was not initialised")),
+        };
+        match scan {
+            Ok(scan) => {
+                if scan.skipped > 0 {
+                    note(format!(
+                        "skipped {} image(s) below the OCR minimum area ({MIN_OCR_PIXEL_AREA} px)",
+                        scan.skipped
+                    ));
+                }
+                for failure in &scan.failures {
+                    note(format!("an image on the page could not be read: {failure}"));
+                }
+                if scan.regions.is_empty() {
+                    note("page produced no OCR text".to_owned());
+                }
+                add_scan(&mut page, scan);
+            }
+            Err(e) => note(format!("page needs OCR, which did not run: {e}")),
+        }
+        if !pdf::has_text(&page) {
+            page.provenance = Provenance::Fallback;
         }
         pages.push(page);
     }
 
-    if !any_text {
-        return Err(ConvertError::Unsupported {
-            reason: "no extractable text: pages have no text layer and OCR produced nothing"
-                .to_owned(),
-        });
-    }
-
-    Ok(Conversion {
-        kind: Kind::Pdf,
-        markdown: markdown_pages.join("\n\n---\n\n"),
+    pdf::finish(
         pages,
         dropped,
-    })
+        "no extractable text: pages have no text layer and OCR produced nothing",
+    )
 }
 
-/// Does the page carry any native text? If so it is never OCR'd.
-fn has_native_text(doc: &PdfDocument, index: usize) -> Result<bool, ConvertError> {
-    let lines = doc.extract_text_lines(index).map_err(engine_err)?;
-    Ok(lines.iter().any(|line| !line.text.trim().is_empty()))
+/// The text read from the images of one page.
+struct Scan {
+    regions: Vec<Region>,
+    text: String,
+    /// Images below [`MIN_OCR_PIXEL_AREA`].
+    skipped: usize,
+    /// One reason for each image that could not be decoded or read.
+    failures: Vec<String>,
 }
 
-/// OCR every embedded image on a page. Returns the page, its Markdown and
-/// the number of images skipped for being below [`MIN_OCR_PIXEL_AREA`].
-fn ocr_page(
-    doc: &PdfDocument,
-    index: usize,
-    engine: &OcrEngine,
-) -> Result<(Page, String, usize), ConvertError> {
-    let images = doc.extract_images(index).map_err(engine_err)?;
-    let (llx, lly, urx, ury) = doc.get_page_media_box(index).map_err(engine_err)?;
+/// Add the text of a scan to a page that can already hold native text.
+///
+/// A native line that the scan also shows is left out, so that a short
+/// searchable layer does not appear twice. The rest goes before or after the
+/// scan text, by its place on the page.
+fn add_scan(page: &mut Page, scan: Scan) {
+    if scan.regions.is_empty() {
+        return;
+    }
+    let seen: Vec<String> = scan.regions.iter().map(|r| normalised(&r.text)).collect();
+    let native = std::mem::take(&mut page.regions);
+    let native_count = native.len();
+    let kept: Vec<Region> = native
+        .into_iter()
+        .filter(|region| !seen.contains(&normalised(&region.text)))
+        .collect();
+    // Only the unchanged layout pass has headings, so keep it when it can stay.
+    let native_text = if kept.len() == native_count {
+        std::mem::take(&mut page.markdown)
+    } else {
+        kept.iter()
+            .map(|region| region.text.trim())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let native_first = top(&kept) > top(&scan.regions);
+    let scan_confidence: Vec<f32> = scan.regions.iter().filter_map(|r| r.confidence).collect();
+    let (texts, regions) = if native_first {
+        ([native_text, scan.text], [kept, scan.regions])
+    } else {
+        ([scan.text, native_text], [scan.regions, kept])
+    };
+    page.markdown = texts
+        .iter()
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    page.regions = regions.into_iter().flatten().collect();
+    page.provenance = Provenance::Ocr;
+    page.confidence = mean(&scan_confidence);
+}
+
+/// The highest edge of the regions, in PDF user space (`y` goes up).
+fn top(regions: &[Region]) -> f32 {
+    regions
+        .iter()
+        .filter_map(|region| region.bbox.as_ref())
+        .map(|bbox| bbox.y + bbox.height)
+        .fold(f32::MIN, f32::max)
+}
+
+fn normalised(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// OCR every embedded image on a page. One bad image does not stop the rest.
+fn ocr_page(doc: &PdfDocument, index: usize, engine: &OcrEngine) -> Result<Scan, ConvertError> {
+    let images = doc.extract_images(index).map_err(pdf::engine_err)?;
+    let (llx, lly, urx, ury) = doc.get_page_media_box(index).map_err(pdf::engine_err)?;
     let page_box = Bbox {
         x: llx,
         y: lly,
@@ -190,7 +237,7 @@ fn ocr_page(
 
     let mut regions: Vec<Region> = Vec::new();
     let mut text_parts: Vec<String> = Vec::new();
-    let mut confidences: Vec<f32> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
     let mut skipped = 0usize;
 
     for image in &images {
@@ -200,8 +247,17 @@ fn ocr_page(
             continue;
         }
 
-        let decoded = image.to_dynamic_image().map_err(engine_err)?;
-        let output = engine.ocr_image(&decoded).map_err(engine_err)?;
+        let read = image
+            .to_dynamic_image()
+            .map_err(|e| e.to_string())
+            .and_then(|decoded| engine.ocr_image(&decoded).map_err(|e| e.to_string()));
+        let output = match read {
+            Ok(output) => output,
+            Err(e) => {
+                failures.push(e);
+                continue;
+            }
+        };
 
         let wpx = width.max(1) as f32;
         let hpx = height.max(1) as f32;
@@ -222,7 +278,6 @@ fn ocr_page(
         };
 
         for span in &output.spans {
-            confidences.push(span.confidence);
             regions.push(Region {
                 text: span.text.clone(),
                 bbox: Some(page_bbox(&span.bounding_rect(), wpx, hpx, matrix)),
@@ -237,21 +292,12 @@ fn ocr_page(
         }
     }
 
-    let provenance = if regions.is_empty() {
-        Provenance::Fallback
-    } else {
-        Provenance::Ocr
-    };
-    let confidence = mean(&confidences);
-    let page = Page {
-        index,
-        width: None,
-        height: None,
+    Ok(Scan {
         regions,
-        provenance,
-        confidence,
-    };
-    Ok((page, text_parts.join("\n"), skipped))
+        text: text_parts.join("\n"),
+        skipped,
+        failures,
+    })
 }
 
 fn convert_image(input: &[u8], kind: Kind, ocr: &OcrConfig) -> Result<Conversion, ConvertError> {
@@ -291,11 +337,12 @@ fn convert_image(input: &[u8], kind: Kind, ocr: &OcrConfig) -> Result<Conversion
         regions,
         provenance: Provenance::Ocr,
         confidence: mean(&confidences),
+        markdown: output.text_in_reading_order(),
     };
 
     Ok(Conversion {
         kind,
-        markdown: output.text_in_reading_order(),
+        markdown: page.markdown.clone(),
         pages: vec![page],
         dropped: Vec::new(),
     })

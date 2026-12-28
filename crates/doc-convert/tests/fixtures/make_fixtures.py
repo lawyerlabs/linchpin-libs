@@ -8,9 +8,15 @@ doc.docx  - Heading 1, two paragraphs, a bullet list, a numbered list
 empty.pdf - a valid one-page PDF with an empty content stream.
 oversize.docx - a DOCX whose document.xml text exceeds DOCX_LIMITS
             text_chars (4 Mi chars); must be rejected, not truncated.
+scans.pdf - page 1 is text, page 2 is a full-page image, page 3 is a
+            full-page image with a typed stamp. The image is blank: these
+            pages test the report of an unread image, not OCR.
+locked.pdf - a PDF with an /Encrypt entry that no empty password opens.
+tracked.docx - one paragraph with a tracked deletion and insertion.
 """
 import os
 import zipfile
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -19,12 +25,13 @@ def esc(s):
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def write_pdf(path, pages):
+def write_pdf(path, pages, trailer=""):
     """pages: list of content-stream byte strings (one per page).
 
     Layout: 1 Catalog, 2 Pages, then per-page (page, content) pairs,
     then the shared Helvetica font object."""
     font_num = 3 + 2 * len(pages)
+    image_num = font_num + 1
     out_objs = {
         1: b"<< /Type /Catalog /Pages 2 0 R >>",
     }
@@ -33,13 +40,21 @@ def write_pdf(path, pages):
         content_num = page_num + 1
         out_objs[page_num] = (
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            f"/Resources << /Font << /F1 {font_num} 0 R >> >> "
+            f"/Resources << /Font << /F1 {font_num} 0 R >> "
+            f"/XObject << /Im1 {image_num} 0 R >> >> "
             f"/Contents {content_num} 0 R >>"
         ).encode()
         out_objs[content_num] = (
             b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream"
         )
     out_objs[font_num] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    # A blank 1000 x 1000 one-bit image, for the pages that draw /Im1.
+    pixels = zlib.compress(b"\xff" * (125 * 1000), 9)
+    out_objs[image_num] = (
+        b"<< /Type /XObject /Subtype /Image /Width 1000 /Height 1000 "
+        b"/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode "
+        b"/Length %d >>\nstream\n" % len(pixels) + pixels + b"\nendstream"
+    )
     # Fix Kids to the rebuilt page numbers.
     kids = " ".join(f"{3 + 2 * i} 0 R" for i in range(len(pages)))
     out_objs[2] = f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode()
@@ -54,7 +69,7 @@ def write_pdf(path, pages):
     data += b"0000000000 65535 f \n"
     for num in range(1, max(out_objs) + 1):
         data += f"{offsets[num]:010d} 00000 n \n".encode()
-    data += (f"trailer\n<< /Size {max(out_objs) + 1} /Root 1 0 R >>\n"
+    data += (f"trailer\n<< /Size {max(out_objs) + 1} /Root 1 0 R {trailer}>>\n"
              f"startxref\n{xref_pos}\n%%EOF\n").encode()
     with open(path, "wb") as f:
         f.write(data)
@@ -151,6 +166,23 @@ def main():
         pdf_text([(12, "Second page body text follows here.")]),
     ])
     write_pdf(os.path.join(HERE, "empty.pdf"), [b""])
+    scan = b"q 612 0 0 792 0 0 cm /Im1 Do Q\n"
+    write_pdf(os.path.join(HERE, "scans.pdf"), [
+        pdf_text([(12, "The first page is typed text.")]),
+        scan,
+        scan + b"BT /F1 9 Tf 480 20 Td (ABC000123) Tj ET",
+    ])
+    write_pdf(
+        os.path.join(HERE, "locked.pdf"),
+        [pdf_text([(12, "This text is not readable.")])],
+        f"/ID [<{'00' * 16}> <{'00' * 16}>] /Encrypt << /Filter /Standard /V 2 /R 3 "
+        f"/Length 128 /P -4 /O <{'11' * 32}> /U <{'22' * 32}> >> ",
+    )
+    tracked = ('<w:p><w:r><w:t xml:space="preserve">The rent is </w:t></w:r>'
+               '<w:del w:id="1" w:author="A"><w:r><w:delText>$4,250.00</w:delText></w:r></w:del>'
+               '<w:ins w:id="2" w:author="A"><w:r><w:t>$4,900.00</w:t></w:r></w:ins>'
+               '<w:r><w:t xml:space="preserve"> a month.</w:t></w:r></w:p>')
+    write_docx(os.path.join(HERE, "tracked.docx"), tracked)
     body = "".join([
         para("Sample Memorandum", style="Heading1"),
         para("This memorandum summarises the sample terms."),
