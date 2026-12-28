@@ -39,7 +39,8 @@ pub enum Provenance {
     /// Extracted from the document's native text layer.
     NativeText,
     /// Recognised by OCR (L2 only). A page with this value can also hold
-    /// native regions, such as a stamp typed on a scan.
+    /// native text, such as a typed page with a picture of a receipt: its
+    /// blocks and regions say which text is which.
     Ocr,
     /// The page needs OCR, but OCR produced nothing or could not run (L2
     /// only). `Conversion::dropped` holds the reason.
@@ -69,7 +70,15 @@ pub struct Region {
     pub confidence: Option<f32>,
 }
 
-/// One page of the converted document.
+/// A part of a page's Markdown that comes from one kind of source. Text of
+/// a picture has its own block, so that a caller can ask for a check of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub markdown: String,
+    pub provenance: Provenance,
+}
+
+/// One page of the converted document. A DOCX is one page without regions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page {
     pub index: usize,
@@ -78,9 +87,28 @@ pub struct Page {
     pub regions: Vec<Region>,
     pub provenance: Provenance,
     pub confidence: Option<f32>,
-    /// This page's part of [`Conversion::markdown`]; empty when no text
-    /// was read. A caller can use it to mark an unread page in its place.
-    pub markdown: String,
+    /// This page's part of [`Conversion::markdown`], in order; empty when
+    /// no text was read. No block is blank.
+    pub blocks: Vec<Block>,
+}
+
+impl Page {
+    /// The Markdown of all blocks of this page.
+    pub fn markdown(&self) -> String {
+        self.blocks
+            .iter()
+            .map(|block| block.markdown.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+}
+
+/// One block, or none if there is no text to put in it.
+pub(crate) fn block(markdown: String, provenance: Provenance) -> Option<Block> {
+    (!markdown.trim().is_empty()).then_some(Block {
+        markdown,
+        provenance,
+    })
 }
 
 /// A fact about content that was not converted (empty page, unread image,
@@ -96,7 +124,7 @@ pub struct Note {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conversion {
     pub kind: Kind,
-    /// The [`Page::markdown`] of every page with text, in page order. A page
+    /// The Markdown of every [`Page`] with text, in page order. A page
     /// without text leaves no trace here: read [`Conversion::dropped`].
     pub markdown: String,
     pub pages: Vec<Page>,
@@ -206,7 +234,7 @@ pub fn convert(
     check_input(input, opts)?;
     match detect(input, kind_hint)? {
         Kind::Pdf => pdf::convert_pdf(input, opts),
-        Kind::Docx => docx::convert_docx(input, opts),
+        Kind::Docx => docx::convert_docx(input, None),
         Kind::Png | Kind::Jpeg => Err(ConvertError::Unsupported {
             reason: "image input requires OCR, which is not available in this build".to_owned(),
         }),

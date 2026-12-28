@@ -2,15 +2,15 @@
 //!
 //! Scanned pages (no text layer) are not OCR'd in L1: they produce a
 //! `dropped` note, and a document whose pages all come up empty is an
-//! `Unsupported` error — never an empty success. A page whose text layer
-//! does not cover a large image (a stamp typed on a scan) gets a note too.
+//! `Unsupported` error — never an empty success. A page with an image
+//! that its text layer does not cover gets a note too.
 
-use pdf_oxide::PdfDocument;
 use pdf_oxide::converters::ConversionOptions;
 use pdf_oxide::error::Error as PdfError;
 use pdf_oxide::geometry::Rect;
+use pdf_oxide::{PdfDocument, PdfImageHandle};
 
-use crate::{Bbox, Conversion, ConvertError, Kind, Note, Options, Page, Provenance, Region};
+use crate::{Bbox, Conversion, ConvertError, Kind, Note, Options, Page, Provenance, Region, block};
 
 /// Markdown conversion options for `pdf_oxide`: heading detection on
 /// (font-size clustering), no tables (the spike showed `extract_tables`
@@ -33,14 +33,10 @@ pub fn pdf_options() -> ConversionOptions {
 /// noise and cost. Named so the threshold is testable and auditable.
 pub const MIN_OCR_PIXEL_AREA: u64 = 100_000;
 
-/// Share of the page that images must cover before a page with a text layer
-/// is checked for unread images.
-const MIN_IMAGE_COVERAGE: f32 = 0.25;
-
-/// Native characters over the images from which the text layer counts as the
-/// text of those images, as in a searchable scan. A stamp or a page number
+/// Native characters over an image from which the text layer counts as the
+/// text of that image, as in a searchable scan. A stamp or a page number
 /// is far shorter; a line or two of a contract is about this long.
-const MIN_COVERING_CHARS: usize = 200;
+pub(crate) const MIN_COVERING_CHARS: usize = 200;
 
 pub(crate) fn engine_err(e: PdfError) -> ConvertError {
     match e {
@@ -99,61 +95,94 @@ pub(crate) fn native_page(doc: &PdfDocument, index: usize) -> Result<Page, Conve
         regions,
         provenance: Provenance::NativeText,
         confidence: None,
-        markdown,
+        blocks: block(markdown, Provenance::NativeText)
+            .into_iter()
+            .collect(),
     })
 }
 
 pub(crate) fn has_text(page: &Page) -> bool {
-    !page.markdown.trim().is_empty() || !page.regions.is_empty()
+    !page.blocks.is_empty() || !page.regions.is_empty()
 }
 
-/// Does the page hold large images whose text the text layer does not carry?
+/// The images on a page whose text the text layer does not carry.
 ///
-/// A scan with a Bates number typed on it has a text layer, but that layer
-/// is not the page. A searchable scan also has both, and there the text
-/// layer lies over the image and is long.
-pub(crate) fn has_unread_images(doc: &PdfDocument, page: &Page) -> Result<bool, ConvertError> {
-    let (llx, lly, urx, ury) = doc.get_page_media_box(page.index).map_err(engine_err)?;
-    let images: Vec<(Rect, u64)> = doc
-        .page_image_handles(page.index)
-        .map_err(engine_err)?
+/// On a page without a text layer these are all images. On a typed page they
+/// are the pictures: a scan under a typed Bates number, a photo of a receipt.
+/// A searchable scan has both, and there the text layer lies over the image.
+pub(crate) fn unread_images<'a>(
+    doc: &'a PdfDocument,
+    page: &Page,
+) -> Result<Vec<PdfImageHandle<'a>>, ConvertError> {
+    let images = doc.page_image_handles(page.index).map_err(engine_err)?;
+    if !has_text(page) {
+        return Ok(images);
+    }
+    let placed: Vec<(Rect, u64)> = images
         .iter()
         .map(|image| (image.bbox, u64::from(image.width) * u64::from(image.height)))
         .collect();
-    Ok(images_unread(
-        &Rect::new(llx, lly, urx - llx, ury - lly),
-        &images,
-        &page.regions,
-    ))
+    let unread = unread(&placed, &page.regions);
+    Ok(images
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| unread.contains(i))
+        .map(|(_, image)| image)
+        .collect())
 }
 
-/// The rule behind [`has_unread_images`]: `images` are placements in page
-/// space with their pixel areas. Areas are summed, because one scanned page
-/// can arrive as many tiles.
-fn images_unread(page: &Rect, images: &[(Rect, u64)], regions: &[Region]) -> bool {
-    let overlap = |a: &Rect| {
-        let w = (a.x + a.width).min(page.x + page.width) - a.x.max(page.x);
-        let h = (a.y + a.height).min(page.y + page.height) - a.y.max(page.y);
-        w.max(0.0) * h.max(0.0)
+/// The rule behind [`unread_images`]: `images` are placements in page space
+/// with their pixel areas. Images that touch count as one, because one
+/// scanned page can arrive as many tiles.
+fn unread(images: &[(Rect, u64)], regions: &[Region]) -> Vec<usize> {
+    let touch = |a: &Rect, b: &Rect| {
+        a.x <= b.x + b.width + 1.0
+            && b.x <= a.x + a.width + 1.0
+            && a.y <= b.y + b.height + 1.0
+            && b.y <= a.y + a.height + 1.0
     };
-    let covered: f32 = images.iter().map(|(bbox, _)| overlap(bbox)).sum();
-    let pixels: u64 = images.iter().map(|(_, area)| area).sum();
-    if pixels < MIN_OCR_PIXEL_AREA || covered < page.width * page.height * MIN_IMAGE_COVERAGE {
-        return false;
+    let mut groups: Vec<(Rect, Vec<usize>)> = Vec::new();
+    for (i, (bbox, _)) in images.iter().enumerate() {
+        let (mut hull, mut members) = (*bbox, vec![i]);
+        while let Some(at) = groups.iter().position(|(other, _)| touch(&hull, other)) {
+            let (other, others) = groups.swap_remove(at);
+            let (x, y) = (hull.x.min(other.x), hull.y.min(other.y));
+            hull = Rect::new(
+                x,
+                y,
+                (hull.x + hull.width).max(other.x + other.width) - x,
+                (hull.y + hull.height).max(other.y + other.height) - y,
+            );
+            members.extend(others);
+        }
+        groups.push((hull, members));
     }
-    let chars_over_images: usize = regions
-        .iter()
-        .filter(|region| {
-            region.bbox.as_ref().is_some_and(|b| {
-                let (x, y) = (b.x + b.width / 2.0, b.y + b.height / 2.0);
-                images
-                    .iter()
-                    .any(|(i, _)| x >= i.x && x <= i.x + i.width && y >= i.y && y <= i.y + i.height)
-            })
+
+    groups
+        .into_iter()
+        .filter(|(hull, members)| {
+            let pixels: u64 = members.iter().map(|&i| images[i].1).sum();
+            let chars: usize = regions
+                .iter()
+                .filter(|region| {
+                    region.bbox.as_ref().is_some_and(|b| {
+                        let (x, y) = (b.x + b.width / 2.0, b.y + b.height / 2.0);
+                        x >= hull.x
+                            && x <= hull.x + hull.width
+                            && y >= hull.y
+                            && y <= hull.y + hull.height
+                    })
+                })
+                .map(|region| char_count(&region.text))
+                .sum();
+            pixels >= MIN_OCR_PIXEL_AREA && chars < MIN_COVERING_CHARS
         })
-        .map(|region| region.text.chars().filter(|c| !c.is_whitespace()).count())
-        .sum();
-    chars_over_images < MIN_COVERING_CHARS
+        .flat_map(|(_, members)| members)
+        .collect()
+}
+
+pub(crate) fn char_count(text: &str) -> usize {
+    text.chars().filter(|c| !c.is_whitespace()).count()
 }
 
 /// Join the pages into one result. `no_text` is the reason to report when no
@@ -173,7 +202,7 @@ pub(crate) fn finish(
     }
     let markdown = pages
         .iter()
-        .map(|page| page.markdown.as_str())
+        .map(Page::markdown)
         .filter(|markdown| !markdown.trim().is_empty())
         .collect::<Vec<_>>()
         .join("\n\n---\n\n");
@@ -195,9 +224,12 @@ pub fn convert_pdf(input: &[u8], opts: &Options) -> Result<Conversion, ConvertEr
         let message = if !has_text(&page) {
             Some("page has no extractable text layer".to_owned())
         } else {
-            match has_unread_images(&doc, &page) {
-                Ok(true) => Some("page holds an image that was not read (needs OCR)".to_owned()),
-                Ok(false) => None,
+            match unread_images(&doc, &page) {
+                Ok(images) if images.is_empty() => None,
+                Ok(images) => Some(format!(
+                    "{} image(s) on the page were not read (needs OCR)",
+                    images.len()
+                )),
                 Err(e) => Some(format!("images on the page could not be checked: {e}")),
             }
         };
@@ -243,31 +275,39 @@ mod tests {
     #[test]
     fn a_stamp_does_not_carry_the_text_of_a_scan() {
         let scan = [(PAGE, 2_000_000)];
-        assert!(images_unread(&PAGE, &scan, &[line("ABC000123", 20.0)]));
+        assert_eq!(unread(&scan, &[line("ABC000123", 20.0)]), [0]);
     }
 
     #[test]
     fn a_searchable_scan_is_not_read_again() {
-        let scan = [(PAGE, 2_000_000)];
         let long = "word ".repeat(MIN_COVERING_CHARS / 4 + 1);
-        assert!(!images_unread(&PAGE, &scan, &[line(&long, 400.0)]));
+        let strips: Vec<(Rect, u64)> = (0..10)
+            .map(|i| (Rect::new(0.0, 79.2 * i as f32, 612.0, 79.2), 200_000))
+            .collect();
+        for images in [vec![(PAGE, 2_000_000)], strips] {
+            assert!(unread(&images, &[line(&long, 400.0)]).is_empty());
+        }
     }
 
     #[test]
-    fn text_beside_an_image_is_not_the_text_of_the_image() {
-        let half = [(Rect::new(0.0, 0.0, 612.0, 396.0), 1_000_000)];
+    fn a_picture_on_a_typed_page_is_unread() {
         let long = "word ".repeat(MIN_COVERING_CHARS);
-        assert!(images_unread(&PAGE, &half, &[line(&long, 600.0)]));
-        assert!(!images_unread(&PAGE, &half, &[line(&long, 200.0)]));
+        // The second picture is far from the first. Text lies over it.
+        let pictures = [
+            (Rect::new(72.0, 500.0, 200.0, 100.0), 400_000),
+            (Rect::new(72.0, 100.0, 400.0, 100.0), 400_000),
+        ];
+        let text = [line(&long, 700.0), line(&long, 150.0)];
+        assert_eq!(unread(&pictures, &text), [0]);
     }
 
     #[test]
-    fn a_logo_is_ignored_and_tiles_count_together() {
-        let logo = [(Rect::new(72.0, 700.0, 100.0, 40.0), 400_000)];
-        assert!(!images_unread(&PAGE, &logo, &[line("Letterhead", 600.0)]));
+    fn a_small_logo_is_ignored_but_small_tiles_count_together() {
+        let logo = [(Rect::new(72.0, 700.0, 100.0, 40.0), 9_000)];
+        assert!(unread(&logo, &[line("Letterhead", 600.0)]).is_empty());
         let tiles: Vec<(Rect, u64)> = (0..10)
             .map(|i| (Rect::new(0.0, 79.2 * i as f32, 612.0, 79.2), 50_000))
             .collect();
-        assert!(images_unread(&PAGE, &tiles, &[line("ABC000123", 20.0)]));
+        assert_eq!(unread(&tiles, &[line("ABC000123", 20.0)]).len(), 10);
     }
 }

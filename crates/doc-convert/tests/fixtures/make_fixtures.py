@@ -12,9 +12,11 @@ scans.pdf - page 1 is text, page 2 is a full-page image, page 3 is a
             full-page image with a typed stamp. The image is blank: these
             pages test the report of an unread image, not OCR.
 locked.pdf - a PDF with an /Encrypt entry that no empty password opens.
+picture.docx - one paragraph and a blank picture, large enough for OCR.
 tracked.docx - one paragraph with a tracked deletion and insertion.
 """
 import os
+import struct
 import zipfile
 import zlib
 
@@ -146,15 +148,44 @@ DOC_RELS = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 </Relationships>"""
 
 
-def write_docx(path, body_xml):
+def blank_png(w, h):
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data)))
+    rows = (b"\0" + b"\xff" * ((w + 7) // 8)) * h
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 1, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+
+
+def picture():
+    """A paragraph that holds the picture of write_docx(..., png)."""
+    a = "http://schemas.openxmlformats.org/drawingml/2006"
+    return (f'<w:p><w:r><w:drawing><wp:inline xmlns:wp="{a}/wordprocessingDrawing">'
+            '<wp:extent cx="2743200" cy="914400"/><wp:docPr id="1" name="Picture 1"/>'
+            f'<a:graphic xmlns:a="{a}/main"><a:graphicData uri="{a}/picture">'
+            f'<pic:pic xmlns:pic="{a}/picture"><pic:nvPicPr><pic:cNvPr id="1" name="p"/>'
+            '<pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+            'r:embed="rId3"/></pic:blipFill><pic:spPr/></pic:pic></a:graphicData></a:graphic>'
+            '</wp:inline></w:drawing></w:r></w:p>')
+
+
+def write_docx(path, body_xml, png=None):
     doc = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
            f'<w:body>{body_xml}</w:body></w:document>')
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("[Content_Types].xml", CONTENT_TYPES)
+        z.writestr("[Content_Types].xml", CONTENT_TYPES if png is None else CONTENT_TYPES.replace(
+            "<Override", '<Default Extension="png" ContentType="image/png"/>\n<Override', 1))
         z.writestr("_rels/.rels", RELS)
         z.writestr("word/document.xml", doc)
-        z.writestr("word/_rels/document.xml.rels", DOC_RELS)
+        rels = DOC_RELS
+        if png is not None:
+            rels = rels.replace("</Relationships>", (
+                '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument'
+                '/2006/relationships/image" Target="media/image1.png"/>\n</Relationships>'))
+            z.writestr("word/media/image1.png", png)
+        z.writestr("word/_rels/document.xml.rels", rels)
         z.writestr("word/styles.xml", STYLES)
         z.writestr("word/numbering.xml", NUMBERING)
 
@@ -183,6 +214,8 @@ def main():
                '<w:ins w:id="2" w:author="A"><w:r><w:t>$4,900.00</w:t></w:r></w:ins>'
                '<w:r><w:t xml:space="preserve"> a month.</w:t></w:r></w:p>')
     write_docx(os.path.join(HERE, "tracked.docx"), tracked)
+    write_docx(os.path.join(HERE, "picture.docx"),
+               para("The receipt is below.") + picture(), blank_png(1000, 400))
     body = "".join([
         para("Sample Memorandum", style="Heading1"),
         para("This memorandum summarises the sample terms."),

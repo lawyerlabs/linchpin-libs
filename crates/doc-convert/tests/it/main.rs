@@ -174,12 +174,12 @@ fn an_unread_image_is_reported_even_under_typed_text() {
 #[test]
 fn each_page_carries_its_own_markdown() {
     let out = convert(&fixture("scans.pdf"), None, &defaults()).expect("scans.pdf");
-    assert!(out.pages[0].markdown.contains("typed text"));
-    assert!(out.pages[1].markdown.trim().is_empty());
-    let joined: Vec<&str> = out
+    assert!(out.pages[0].markdown().contains("typed text"));
+    assert!(out.pages[1].blocks.is_empty());
+    let joined: Vec<String> = out
         .pages
         .iter()
-        .map(|page| page.markdown.as_str())
+        .map(doc_convert::Page::markdown)
         .filter(|markdown| !markdown.trim().is_empty())
         .collect();
     assert_eq!(out.markdown, joined.join("\n\n---\n\n"));
@@ -205,7 +205,14 @@ fn a_tracked_deletion_is_left_out_and_reported() {
     assert!(out.markdown.contains("$4,900.00"), "{}", out.markdown);
     assert!(!out.markdown.contains("$4,250.00"), "{}", out.markdown);
     assert_eq!(noted_pages(&out), [None], "{:?}", out.dropped);
-    assert_eq!(out.pages[0].markdown, out.markdown);
+    assert_eq!(out.pages[0].markdown(), out.markdown);
+}
+
+#[test]
+fn a_picture_in_a_docx_is_reported() {
+    let out = convert(&fixture("picture.docx"), None, &defaults()).expect("picture.docx");
+    assert!(out.markdown.contains("The receipt is below."));
+    assert_eq!(noted_pages(&out), [None], "{:?}", out.dropped);
 }
 
 #[test]
@@ -397,6 +404,45 @@ mod ocr {
         let stamp = page.regions.last().expect("stamp region");
         assert_eq!(stamp.provenance, doc_convert::Provenance::NativeText);
         assert!(out.dropped.is_empty(), "{:?}", out.dropped);
+    }
+
+    /// The text of a picture is read, and stays apart from the typed text.
+    fn assert_receipt_is_apart(out: &doc_convert::Conversion) {
+        let [typed, picture] = out.pages[0].blocks.as_slice() else {
+            panic!("expected two blocks, got {:?}", out.pages[0].blocks);
+        };
+        assert_eq!(typed.provenance, doc_convert::Provenance::NativeText);
+        assert!(typed.markdown.contains("The Tenant paid"), "{typed:?}");
+        assert!(!typed.markdown.contains("RECEIPT"), "{typed:?}");
+        assert_eq!(picture.provenance, doc_convert::Provenance::Ocr);
+        assert!(picture.markdown.contains("RECEIPT"), "{picture:?}");
+        assert_eq!(out.pages[0].provenance, doc_convert::Provenance::Ocr);
+        assert!(out.dropped.is_empty(), "{:?}", out.dropped);
+    }
+
+    #[test]
+    fn a_picture_on_a_typed_page_is_read() {
+        let Some(cfg) = models() else { return };
+        for name in ["receipt.pdf", "receipt.docx"] {
+            let Some(bytes) = ocr_fixture(name) else {
+                return;
+            };
+            let out = convert_with_ocr(&bytes, None, &defaults(), &cfg).expect(name);
+            assert_receipt_is_apart(&out);
+        }
+    }
+
+    #[test]
+    fn a_docx_without_models_keeps_its_text() {
+        let out = convert_with_ocr(
+            &fixture("picture.docx"),
+            None,
+            &defaults(),
+            &OcrConfig::default(),
+        )
+        .expect("the document has typed text");
+        assert!(out.markdown.contains("The receipt is below."));
+        assert_eq!(noted_pages(&out), [None], "{:?}", out.dropped);
     }
 
     #[test]
