@@ -17,6 +17,8 @@ import PIL.Image
 import PIL.ImageDraw
 import PIL.ImageFont
 
+from make_fixtures import para, picture, write_docx
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "out")
 
@@ -86,10 +88,11 @@ def render_logo():
     return img
 
 
-def write_pdf(path, images_with_matrices, page_w, page_h):
+def write_pdf(path, images_with_matrices, page_w, page_h, typed=()):
     """Write a one-page PDF drawing each image at (x, y, w, h) in points.
 
     `images_with_matrices` is a list of (jpeg_bytes, w, h, x, y, w_pts, h_pts).
+    `typed` is native text, as (x, y, size, text) tuples.
     """
     objs = []
     objs.append(b"<< /Type /Catalog /Pages 2 0 R >>")
@@ -100,7 +103,10 @@ def write_pdf(path, images_with_matrices, page_w, page_h):
         name = f"Im{i}"
         xobj_names.append(name)
         content.append(f"q {wp:.2f} 0 0 {hp:.2f} {x:.2f} {y:.2f} cm /{name} Do Q")
-    res = "<< /XObject << " + " ".join(f"/{n} {4 + i} 0 R" for i, n in enumerate(xobj_names)) + " >> >>"
+    res = "<< /XObject << " + " ".join(f"/{n} {4 + i} 0 R" for i, n in enumerate(xobj_names)) + " >> "
+    res += "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>"
+    for x, y, size, text in typed:
+        content.append(f"BT /F1 {size} Tf {x} {y} Td ({text}) Tj ET")
     objs.append(
         (
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.2f} {page_h:.2f}] "
@@ -176,6 +182,31 @@ def main():
         PAGE_W,
         PAGE_H,
     )
+
+    # 5. The same scan with a Bates number typed at the foot. The typed text
+    #    must not hide the scan.
+    write_pdf(
+        os.path.join(OUT, "stamped.pdf"),
+        [(jpeg(scan), PAGE_W, PAGE_H, 0, 0, PAGE_W, PAGE_H)],
+        PAGE_W,
+        PAGE_H,
+        typed=[(1000, 40, 18, "ABC000123")],
+    )
+
+    # 6. A typed page, and a Word file, with a picture of a receipt.
+    receipt = render([("RECEIPT", True), ("Paid by Sample Holdings Inc", False),
+                      ("Total $1,250.00", False)], 900, 300)
+    clause = "The Tenant paid the invoice, and the receipt is on this page."
+    write_pdf(
+        os.path.join(OUT, "receipt.pdf"),
+        [(jpeg(receipt), 900, 300, 72, 300, 300, 100)],
+        612,
+        792,
+        typed=[(72, 700 - 20 * i, 12, clause) for i in range(5)],
+    )
+    png = io.BytesIO()
+    receipt.save(png, "PNG")
+    write_docx(os.path.join(OUT, "receipt.docx"), para(clause) + picture(), png.getvalue())
 
     print("wrote:", ", ".join(sorted(os.listdir(OUT))))
 

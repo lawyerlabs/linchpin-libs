@@ -19,8 +19,8 @@ mod pdf;
 
 pub use docx::docx_limits;
 #[cfg(feature = "ocr")]
-pub use ocr::{MIN_OCR_PIXEL_AREA, OcrConfig, convert_with_ocr};
-pub use pdf::pdf_options;
+pub use ocr::{OcrConfig, convert_with_ocr};
+pub use pdf::{MIN_OCR_PIXEL_AREA, pdf_options};
 
 use std::fmt;
 
@@ -38,9 +38,12 @@ pub enum Kind {
 pub enum Provenance {
     /// Extracted from the document's native text layer.
     NativeText,
-    /// Recognised by OCR (L2 only).
+    /// Recognised by OCR (L2 only). A page with this value can also hold
+    /// native text, such as a typed page with a picture of a receipt: its
+    /// blocks and regions say which text is which.
     Ocr,
-    /// Extraction fell back after OCR produced nothing (L2 only).
+    /// The page needs OCR, but OCR produced nothing or could not run (L2
+    /// only). `Conversion::dropped` holds the reason.
     Fallback,
 }
 
@@ -67,7 +70,15 @@ pub struct Region {
     pub confidence: Option<f32>,
 }
 
-/// One page of the converted document.
+/// A part of a page's Markdown that comes from one kind of source. Text of
+/// a picture has its own block, so that a caller can ask for a check of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub markdown: String,
+    pub provenance: Provenance,
+}
+
+/// One page of the converted document. A DOCX is one page without regions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page {
     pub index: usize,
@@ -76,10 +87,32 @@ pub struct Page {
     pub regions: Vec<Region>,
     pub provenance: Provenance,
     pub confidence: Option<f32>,
+    /// This page's part of [`Conversion::markdown`], in order; empty when
+    /// no text was read. No block is blank.
+    pub blocks: Vec<Block>,
 }
 
-/// A fact about content that was not converted (empty page, dropped
-/// region). Never hidden: callers surface these to the user.
+impl Page {
+    /// The Markdown of all blocks of this page.
+    pub fn markdown(&self) -> String {
+        self.blocks
+            .iter()
+            .map(|block| block.markdown.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+}
+
+/// One block, or none if there is no text to put in it.
+pub(crate) fn block(markdown: String, provenance: Provenance) -> Option<Block> {
+    (!markdown.trim().is_empty()).then_some(Block {
+        markdown,
+        provenance,
+    })
+}
+
+/// A fact about content that was not converted (empty page, unread image,
+/// deleted text). Never hidden: callers surface these to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
     pub page: Option<usize>,
@@ -91,6 +124,8 @@ pub struct Note {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conversion {
     pub kind: Kind,
+    /// The Markdown of every [`Page`] with text, in page order. A page
+    /// without text leaves no trace here: read [`Conversion::dropped`].
     pub markdown: String,
     pub pages: Vec<Page>,
     pub dropped: Vec<Note>,
@@ -118,6 +153,8 @@ pub enum ConvertError {
     /// The input is a known kind we cannot convert yet, or has no
     /// extractable text. `reason` is plain-language and safe to show.
     Unsupported { reason: String },
+    /// The document is encrypted and does not open without a password.
+    PasswordRequired,
     /// An input, page or output bound was exceeded.
     LimitExceeded { what: String },
     /// The bytes are not a well-formed document of the detected kind.
@@ -130,6 +167,7 @@ impl fmt::Display for ConvertError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupported { reason } => write!(f, "unsupported: {reason}"),
+            Self::PasswordRequired => write!(f, "the document needs a password"),
             Self::LimitExceeded { what } => write!(f, "limit exceeded: {what}"),
             Self::Malformed(msg) => write!(f, "malformed input: {msg}"),
             Self::Engine(msg) => write!(f, "conversion engine error: {msg}"),
@@ -196,7 +234,7 @@ pub fn convert(
     check_input(input, opts)?;
     match detect(input, kind_hint)? {
         Kind::Pdf => pdf::convert_pdf(input, opts),
-        Kind::Docx => docx::convert_docx(input, opts),
+        Kind::Docx => docx::convert_docx(input, None),
         Kind::Png | Kind::Jpeg => Err(ConvertError::Unsupported {
             reason: "image input requires OCR, which is not available in this build".to_owned(),
         }),

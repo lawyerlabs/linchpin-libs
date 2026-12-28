@@ -158,6 +158,63 @@ fn oversize_docx_is_rejected_not_truncated() {
     );
 }
 
+/// The zero-based pages that have a dropped note.
+fn noted_pages(out: &doc_convert::Conversion) -> Vec<Option<usize>> {
+    out.dropped.iter().map(|note| note.page).collect()
+}
+
+#[test]
+fn an_unread_image_is_reported_even_under_typed_text() {
+    let out = convert(&fixture("scans.pdf"), None, &defaults()).expect("scans.pdf");
+    // Page 1 is text. Page 2 has no text. Page 3 has only a typed stamp.
+    assert_eq!(noted_pages(&out), [Some(1), Some(2)], "{:?}", out.dropped);
+    assert!(out.markdown.contains("ABC000123"), "{}", out.markdown);
+}
+
+#[test]
+fn each_page_carries_its_own_markdown() {
+    let out = convert(&fixture("scans.pdf"), None, &defaults()).expect("scans.pdf");
+    assert!(out.pages[0].markdown().contains("typed text"));
+    assert!(out.pages[1].blocks.is_empty());
+    let joined: Vec<String> = out
+        .pages
+        .iter()
+        .map(doc_convert::Page::markdown)
+        .filter(|markdown| !markdown.trim().is_empty())
+        .collect();
+    assert_eq!(out.markdown, joined.join("\n\n---\n\n"));
+}
+
+#[test]
+fn clean_documents_have_no_notes() {
+    for name in ["text.pdf", "doc.docx"] {
+        let out = convert(&fixture(name), None, &defaults()).expect(name);
+        assert!(out.dropped.is_empty(), "{name}: {:?}", out.dropped);
+    }
+}
+
+#[test]
+fn locked_pdf_needs_a_password() {
+    let err = convert(&fixture("locked.pdf"), None, &defaults()).expect_err("locked.pdf");
+    assert!(matches!(err, ConvertError::PasswordRequired), "got {err}");
+}
+
+#[test]
+fn a_tracked_deletion_is_left_out_and_reported() {
+    let out = convert(&fixture("tracked.docx"), None, &defaults()).expect("tracked.docx");
+    assert!(out.markdown.contains("$4,900.00"), "{}", out.markdown);
+    assert!(!out.markdown.contains("$4,250.00"), "{}", out.markdown);
+    assert_eq!(noted_pages(&out), [None], "{:?}", out.dropped);
+    assert_eq!(out.pages[0].markdown(), out.markdown);
+}
+
+#[test]
+fn a_picture_in_a_docx_is_reported() {
+    let out = convert(&fixture("picture.docx"), None, &defaults()).expect("picture.docx");
+    assert!(out.markdown.contains("The receipt is below."));
+    assert_eq!(noted_pages(&out), [None], "{:?}", out.dropped);
+}
+
 #[test]
 fn hint_mismatch_is_malformed() {
     let err = convert(&fixture("text.pdf"), Some(Kind::Docx), &defaults()).expect_err("hint");
@@ -323,6 +380,84 @@ mod ocr {
             top.y,
             bottom.y
         );
+    }
+
+    #[test]
+    fn a_typed_stamp_does_not_hide_the_scan() {
+        let Some(cfg) = models() else { return };
+        let (Some(plain), Some(stamped)) = (ocr_fixture("scan.pdf"), ocr_fixture("stamped.pdf"))
+        else {
+            return;
+        };
+        let plain = convert_with_ocr(&plain, None, &defaults(), &cfg).expect("scan.pdf OCR");
+        let out = convert_with_ocr(&stamped, None, &defaults(), &cfg).expect("stamped.pdf OCR");
+        let page = &out.pages[0];
+        assert_eq!(page.provenance, doc_convert::Provenance::Ocr);
+        assert!(out.markdown.contains("Consideration"), "{}", out.markdown);
+        // The stamp is at the foot, so it comes after the text of the scan.
+        assert!(
+            out.markdown.trim_end().ends_with("ABC000123"),
+            "{}",
+            out.markdown
+        );
+        assert_eq!(page.regions.len(), plain.pages[0].regions.len() + 1);
+        let stamp = page.regions.last().expect("stamp region");
+        assert_eq!(stamp.provenance, doc_convert::Provenance::NativeText);
+        assert!(out.dropped.is_empty(), "{:?}", out.dropped);
+    }
+
+    /// The text of a picture is read, and stays apart from the typed text.
+    fn assert_receipt_is_apart(out: &doc_convert::Conversion) {
+        let [typed, picture] = out.pages[0].blocks.as_slice() else {
+            panic!("expected two blocks, got {:?}", out.pages[0].blocks);
+        };
+        assert_eq!(typed.provenance, doc_convert::Provenance::NativeText);
+        assert!(typed.markdown.contains("The Tenant paid"), "{typed:?}");
+        assert!(!typed.markdown.contains("RECEIPT"), "{typed:?}");
+        assert_eq!(picture.provenance, doc_convert::Provenance::Ocr);
+        assert!(picture.markdown.contains("RECEIPT"), "{picture:?}");
+        assert_eq!(out.pages[0].provenance, doc_convert::Provenance::Ocr);
+        assert!(out.dropped.is_empty(), "{:?}", out.dropped);
+    }
+
+    #[test]
+    fn a_picture_on_a_typed_page_is_read() {
+        let Some(cfg) = models() else { return };
+        for name in ["receipt.pdf", "receipt.docx"] {
+            let Some(bytes) = ocr_fixture(name) else {
+                return;
+            };
+            let out = convert_with_ocr(&bytes, None, &defaults(), &cfg).expect(name);
+            assert_receipt_is_apart(&out);
+        }
+    }
+
+    #[test]
+    fn a_docx_without_models_keeps_its_text() {
+        let out = convert_with_ocr(
+            &fixture("picture.docx"),
+            None,
+            &defaults(),
+            &OcrConfig::default(),
+        )
+        .expect("the document has typed text");
+        assert!(out.markdown.contains("The receipt is below."));
+        assert_eq!(noted_pages(&out), [None], "{:?}", out.dropped);
+    }
+
+    #[test]
+    fn missing_models_do_not_lose_the_typed_pages() {
+        let out = convert_with_ocr(
+            &fixture("scans.pdf"),
+            None,
+            &defaults(),
+            &OcrConfig::default(),
+        )
+        .expect("page 1 is typed text");
+        assert!(out.markdown.contains("typed text"));
+        assert_eq!(noted_pages(&out), [Some(1), Some(2)], "{:?}", out.dropped);
+        assert!(out.dropped[0].message.contains("path is not set"));
+        assert_eq!(out.pages[1].provenance, doc_convert::Provenance::Fallback);
     }
 
     #[test]
