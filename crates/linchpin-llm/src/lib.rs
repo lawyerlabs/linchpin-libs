@@ -19,6 +19,21 @@ pub enum Message {
     Tool { id: String, text: String },
 }
 
+/// Token counts reported by the provider, rather than estimated locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: Option<u64>,
+}
+
+/// A verified complete response and any usage reported for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion {
+    pub text: String,
+    pub usage: Option<Usage>,
+}
+
 /// Tunables for provider clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientConfig {
