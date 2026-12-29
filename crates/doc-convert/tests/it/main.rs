@@ -1,6 +1,9 @@
 //! Integration tests for doc-convert L1 (native PDF + DOCX).
 //! Fixtures are synthetic; see tests/fixtures/make_fixtures.py.
 
+#[cfg(feature = "ocr-indra")]
+mod indra;
+
 use doc_convert::{ConvertError, Kind, Options, convert};
 
 fn fixture(name: &str) -> Vec<u8> {

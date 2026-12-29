@@ -13,11 +13,15 @@
 #![forbid(unsafe_code)]
 
 mod docx;
+#[cfg(feature = "ocr-indra")]
+mod indra;
 #[cfg(feature = "ocr")]
 mod ocr;
 mod pdf;
 
 pub use docx::docx_limits;
+#[cfg(feature = "ocr-indra")]
+pub use indra::{IndraBlock, IndraConfig, IndraEngine, IndraLine, IndraPage, Label};
 #[cfg(feature = "ocr")]
 pub use ocr::{OcrConfig, convert_with_ocr};
 pub use pdf::{MIN_OCR_PIXEL_AREA, pdf_options};

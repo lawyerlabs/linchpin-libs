@@ -71,11 +71,18 @@ because these HTTPS libraries use them. MIT-0 is not on the allowlist. It
 appears only as one choice in an OR expression, and this project uses another,
 approved choice there.
 
+The optional `ocr-indra` feature of `doc-convert` contains a Rust port of parts
+of `indra-ocr` 1.3.1 by Datalab (Apache-2.0,
+https://github.com/datalab-to/indra). It uses `ort` 2.0.0-rc.15 (MIT OR
+Apache-2.0, https://github.com/pykeio/ort) and `libloading` 0.9.1 (ISC,
+https://github.com/nagisa/rust_libloading/).
+
 ## OCR models
 
 OCR models are **not** distributed with this repository. When OCR is used, the
 caller supplies the detection model, recognition model and dictionary as file
-paths; nothing is downloaded at build or run time.
+paths; nothing is downloaded at build or run time. The same applies to the
+Indra Tiny models and the ONNX Runtime library of the `ocr-indra` feature.
 
 linchpin-plugin-contract uses LawyerLabs' MIT OR Apache-2.0 firm-app validator
 and approval matching code. Its dependency licenses, including ring's

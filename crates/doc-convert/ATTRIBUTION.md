@@ -17,6 +17,33 @@ time as file paths; they are never downloaded, bundled or committed.
 | `pdf_oxide` | see `Cargo.lock` | see below | see below | PDF parsing; `ocr-tract` backend |
 | `image` | see `Cargo.lock` | see below | see below | PNG/JPEG decode (optional, `ocr` feature) |
 
+## The `ocr-indra` feature
+
+`src/indra/` is a Rust port of the page pipeline of `indra-ocr` 1.3.1 by
+Datalab (https://github.com/datalab-to/indra), licensed under Apache-2.0. The
+text of that licence is in `LICENSE-APACHE`. The port is a modified version;
+`src/indra/mod.rs` lists the differences.
+
+The feature reads the model files of `datalab-to/indra-tiny` (Apache-2.0,
+https://huggingface.co/datalab-to/indra-tiny, revision
+`3ad0f39b22b21028792139f257a80986b51ea51b`) and an ONNX Runtime library (MIT,
+https://github.com/microsoft/onnxruntime). The caller supplies both as file
+paths. They are never downloaded, bundled or committed here. The larger
+`datalab-to/indra-ocr` models have a restricted licence; this crate refuses
+them, because it checks the SHA-256 of each model file.
+
+The feature adds these crates to the direct dependencies. `ort` is used
+without its download features and with its telemetry switched off.
+
+| Crate | Version | Licence | Source | Role |
+|---|---|---|---|---|
+| ort | 2.0.0-rc.15 | MIT OR Apache-2.0 | https://github.com/pykeio/ort | ONNX Runtime binding |
+| ort-sys | 2.0.0-rc.15 | MIT OR Apache-2.0 | https://github.com/pykeio/ort | used by `ort` |
+| libloading | 0.9.1 | ISC | https://github.com/nagisa/rust_libloading/ | used by `ort` to load the library |
+
+It also uses `serde_json`, `sha2`, `unicode-normalization` and
+`unicode-properties` directly. They are in the table below.
+
 ## Transitive dependency tree (`ocr` feature)
 
 Generated with:
