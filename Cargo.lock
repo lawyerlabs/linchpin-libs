@@ -1669,6 +1669,10 @@ name = "linchpin-guard"
 version = "0.1.0"
 
 [[package]]
+name = "linchpin-html"
+version = "0.1.0"
+
+[[package]]
 name = "linchpin-llm"
 version = "0.1.0"
 
@@ -1719,6 +1723,9 @@ dependencies = [
 [[package]]
 name = "linchpin-staff-ui"
 version = "0.1.0"
+dependencies = [
+ "linchpin-html",
+]
 
 [[package]]
 name = "linchpin-stt"

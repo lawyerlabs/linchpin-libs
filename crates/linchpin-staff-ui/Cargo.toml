@@ -6,3 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 description = "Server-rendered components from the Linchpin staff design catalogue"
+
+[dependencies]
+linchpin-html = { path = "../linchpin-html" }

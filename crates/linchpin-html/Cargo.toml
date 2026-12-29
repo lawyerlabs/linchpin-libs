@@ -1,0 +1,8 @@
+[package]
+name = "linchpin-html"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Unstyled, escaped HTML fragments for host-rendered conversations."
