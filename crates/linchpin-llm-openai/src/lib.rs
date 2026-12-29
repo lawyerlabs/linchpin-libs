@@ -229,15 +229,7 @@ impl OpenAiClient {
         messages: &[Message],
         sink: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<String, ProviderError> {
-        let payload = serde_json::json!({
-            "model": self.model,
-            "stream": true,
-            "messages": messages.iter().map(|m| match m {
-                Message::System(t) => serde_json::json!({"role": "system", "content": t}),
-                Message::User(t) => serde_json::json!({"role": "user", "content": t}),
-                Message::Tool { id, text } => serde_json::json!({"role": "tool", "tool_call_id": id, "content": text}),
-            }).collect::<Vec<_>>(),
-        });
+        let payload = payload(&self.model, messages);
         let url = format!("{}/v1/chat/completions", self.base_url);
         let mut request = self.agent.post(&url).header("Accept", "text/event-stream");
         if let Some(authorization) = &self.authorization {
@@ -265,7 +257,7 @@ impl OpenAiClient {
             // newline-free body is rejected as TooLarge without waiting
             // for EOF or allocating unboundedly.
             let remaining = self.config.max_response_bytes.saturating_sub(total);
-            let allowance = (remaining + 1).clamp(1, 8192);
+            let allowance = remaining.saturating_add(1).min(8192);
             let mut chunk = vec![0u8; allowance];
             let n = reader
                 .by_ref()
@@ -319,6 +311,14 @@ fn handle_line(
         .and_then(serde_json::Value::as_array)
         .filter(|c| !c.is_empty())
         .ok_or_else(bad_response)?;
+    // [DONE] closes the transport even when generation stopped prematurely.
+    if !value["error"].is_null()
+        || !choices[0]["error"].is_null()
+        || (!choices[0]["finish_reason"].is_null()
+            && choices[0]["finish_reason"].as_str() != Some("stop"))
+    {
+        return Err(bad_response());
+    }
     let delta = choices[0]
         .get("delta")
         .and_then(serde_json::Value::as_object)
@@ -376,3 +376,36 @@ fn map_ureq_error(err: ureq::Error) -> ProviderError {
 
 #[cfg(test)]
 mod tls_tests;
+
+fn payload(model: &str, messages: &[Message]) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "stream": true,
+        "messages": messages.iter().map(|m| match m {
+            Message::System(t) => serde_json::json!({"role": "system", "content": t}),
+            Message::Assistant(t) => serde_json::json!({"role": "assistant", "content": t}),
+            Message::User(t) => serde_json::json!({"role": "user", "content": t}),
+            Message::Tool { id, text } => serde_json::json!({"role": "tool", "tool_call_id": id, "content": text}),
+        }).collect::<Vec<_>>(),
+    })
+}
+
+#[test]
+fn prior_reply_keeps_its_role_when_serialized() {
+    let request = payload(
+        "sample",
+        &[
+            Message::User("first".into()),
+            Message::Assistant("reply".into()),
+            Message::User("next".into()),
+        ],
+    );
+    assert_eq!(
+        request["messages"],
+        serde_json::json!([
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":"reply"},
+            {"role":"user","content":"next"}
+        ])
+    );
+}

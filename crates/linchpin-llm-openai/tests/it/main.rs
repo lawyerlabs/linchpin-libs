@@ -324,3 +324,13 @@ fn https_bad_key_or_model_is_rejected_without_echo() {
         assert!(!format!("{err} {err:?}").contains("sk-test"));
     }
 }
+
+#[test]
+fn done_does_not_validate_an_interrupted_or_filtered_answer() {
+    for reason in ["length", "content_filter", "error", "tool_calls"] {
+        let body = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}},\"finish_reason\":\"{reason}\"}}]}}\n\ndata: [DONE]\n\n"
+        );
+        assert_eq!(err_for_body(&body), ProviderErrorKind::BadResponse);
+    }
+}
