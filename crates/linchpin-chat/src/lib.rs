@@ -1,6 +1,14 @@
-//! The host authorizes each request, verifies replies and owns expiry and retry identity.
+//! The host authorizes each request, verifies replies and owns expiry.
+//! Use Session for scoped retries and evidence, Conversation for plain text.
 //! This crate holds completed exchanges only. Serialize changes per conversation.
 #![forbid(unsafe_code)]
+
+mod session;
+#[cfg(feature = "tokenizers")]
+mod tokenizer;
+pub use session::*;
+#[cfg(feature = "tokenizers")]
+pub use tokenizer::LocalTokenizer;
 
 use linchpin_guard::{Decision, FailMode, GuardRequest, Message as GuardMessage, Pipeline, Role};
 use linchpin_llm::Message;
@@ -56,8 +64,7 @@ impl Conversation {
         self.turns.iter()
     }
 
-    /// The trusted prefix includes host instructions and authorized evidence. This
-    /// path refuses rewrites so a changed request must go through review again.
+    /// Plain text only. Never put source text in the trusted prefix.
     pub fn start(
         &mut self,
         expected: u64,
@@ -65,6 +72,19 @@ impl Conversation {
         question: &str,
         guard: &Pipeline,
     ) -> Result<Request, Error> {
+        self.prepare(expected, prefix, question, question, guard, None)
+            .map(|(request, _)| request)
+    }
+
+    fn prepare(
+        &mut self,
+        expected: u64,
+        prefix: &str,
+        question: &str,
+        payload: &str,
+        guard: &Pipeline,
+        budget: Option<&TokenBudget<'_>>,
+    ) -> Result<(Request, Option<usize>), Error> {
         if expected != self.revision {
             return Err(Error::Conflict);
         }
@@ -80,15 +100,38 @@ impl Conversation {
         let available = self
             .bytes
             .checked_sub(prefix.len())
-            .and_then(|n| n.checked_sub(question.len()))
+            .and_then(|n| n.checked_sub(payload.len()))
             .ok_or(Error::Limit)?;
-        let keep = self.suffix(available);
+        let mut keep = self.suffix(available);
         let mut messages = vec![GuardMessage::new(Role::System, prefix)];
         for t in self.turns.iter().skip(self.turns.len() - keep) {
             messages.push(GuardMessage::new(Role::User, &t.question));
             messages.push(GuardMessage::new(Role::Assistant, &t.answer));
         }
-        messages.push(GuardMessage::new(Role::User, question));
+        messages.push(GuardMessage::new(Role::User, payload));
+        // Count the exact candidate including the model's template. Removing
+        // complete pairs preserves role order even with non-additive tokenizers.
+        let tokens = if let Some(budget) = budget {
+            let limit = budget
+                .context
+                .checked_sub(budget.reserve_output)
+                .ok_or(Error::Limit)?;
+            loop {
+                let count = (budget.count)(budget.model, &messages)
+                    .filter(|&n| n > 0)
+                    .ok_or(Error::Limit)?;
+                if count <= limit {
+                    break Some(count);
+                }
+                if keep == 0 {
+                    return Err(Error::Limit);
+                }
+                messages.drain(1..3);
+                keep -= 1;
+            }
+        } else {
+            None
+        };
         let (decision, checked) = guard.run(GuardRequest::new("chat", messages.clone()));
         if !matches!(decision, Decision::Allow) || checked.messages != messages {
             return Err(Error::Denied);
@@ -104,11 +147,14 @@ impl Conversation {
             .collect::<Result<_, _>>()?;
         self.serial = self.serial.checked_add(1).ok_or(Error::Limit)?;
         self.active = Some((self.serial, question.into()));
-        Ok(Request {
-            run: self.serial,
-            messages,
-            omitted: self.revision - keep as u64,
-        })
+        Ok((
+            Request {
+                run: self.serial,
+                messages,
+                omitted: self.revision - keep as u64,
+            },
+            tokens,
+        ))
     }
 
     fn suffix(&self, mut budget: usize) -> usize {
