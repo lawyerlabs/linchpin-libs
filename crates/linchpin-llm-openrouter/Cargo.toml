@@ -9,5 +9,7 @@ description = "OpenRouter provider for linchpin-llm: cloud-only, HTTPS, API-key 
 
 [dependencies]
 linchpin-llm = { path = "../linchpin-llm" }
+linchpin-llm-openai = { path = "../linchpin-llm-openai" }
+
+[dev-dependencies]
 serde_json.workspace = true
-ureq = { version = "3", default-features = false, features = ["json", "rustls"] }

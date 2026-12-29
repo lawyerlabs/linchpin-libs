@@ -1687,8 +1687,8 @@ name = "linchpin-llm-openrouter"
 version = "0.1.0"
 dependencies = [
  "linchpin-llm",
+ "linchpin-llm-openai",
  "serde_json",
- "ureq",
 ]
 
 [[package]]
