@@ -15,11 +15,14 @@
 
 #![forbid(unsafe_code)]
 
-use linchpin_llm::{ClientConfig, ClientError, Message, ProviderError, ProviderErrorKind};
+use linchpin_llm::{
+    ClientConfig, ClientError, Completion, Message, ProviderError, ProviderErrorKind, Usage,
+};
 use std::fmt;
 use std::io::Read;
 use std::net::IpAddr;
 use std::ops::ControlFlow;
+use std::time::Instant;
 use ureq::http::{HeaderValue, Uri};
 use ureq::tls::{RootCerts, TlsConfig};
 
@@ -203,6 +206,7 @@ impl OpenAiClient {
         ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
+            .timeout_global(Some(config.read_timeout))
             .timeout_connect(Some(config.connect_timeout))
             .timeout_per_read(Some(config.read_timeout))
             .timeout_per_write(Some(config.read_timeout))
@@ -229,15 +233,30 @@ impl OpenAiClient {
         messages: &[Message],
         sink: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<String, ProviderError> {
-        let payload = serde_json::json!({
-            "model": self.model,
-            "stream": true,
-            "messages": messages.iter().map(|m| match m {
-                Message::System(t) => serde_json::json!({"role": "system", "content": t}),
-                Message::User(t) => serde_json::json!({"role": "user", "content": t}),
-                Message::Tool { id, text } => serde_json::json!({"role": "tool", "tool_call_id": id, "content": text}),
-            }).collect::<Vec<_>>(),
-        });
+        self.request(messages, sink, false)
+            .map(|result| result.text)
+    }
+
+    /// Request the provider's token counts when supported. Missing counts remain `None`.
+    pub fn complete_with_usage(
+        &self,
+        messages: &[Message],
+        sink: &mut dyn FnMut(&str) -> ControlFlow<()>,
+    ) -> Result<Completion, ProviderError> {
+        self.request(messages, sink, true)
+    }
+
+    fn request(
+        &self,
+        messages: &[Message],
+        sink: &mut dyn FnMut(&str) -> ControlFlow<()>,
+        include_usage: bool,
+    ) -> Result<Completion, ProviderError> {
+        let started = Instant::now();
+        let mut payload = payload(&self.model, messages);
+        if include_usage {
+            payload["stream_options"] = serde_json::json!({"include_usage": true});
+        }
         let url = format!("{}/v1/chat/completions", self.base_url);
         let mut request = self.agent.post(&url).header("Accept", "text/event-stream");
         if let Some(authorization) = &self.authorization {
@@ -259,13 +278,15 @@ impl OpenAiClient {
         let mut reader = response.into_body().into_reader();
         let mut total = 0usize;
         let mut full = String::new();
+        let mut finished = false;
+        let mut usage = None;
         let mut line: Vec<u8> = Vec::new();
         loop {
             // Read at most one byte past the remaining budget, so a
             // newline-free body is rejected as TooLarge without waiting
             // for EOF or allocating unboundedly.
             let remaining = self.config.max_response_bytes.saturating_sub(total);
-            let allowance = (remaining + 1).clamp(1, 8192);
+            let allowance = remaining.saturating_add(1).min(8192);
             let mut chunk = vec![0u8; allowance];
             let n = reader
                 .by_ref()
@@ -282,8 +303,12 @@ impl OpenAiClient {
             chunk.truncate(n);
             for &byte in &chunk {
                 if byte == b'\n' {
-                    if handle_line(&line, &mut full, sink)? {
-                        return Ok(full);
+                    let done = handle_line(&line, &mut full, &mut finished, &mut usage, sink)?;
+                    if started.elapsed() >= self.config.read_timeout {
+                        return Err(ProviderError::new(ProviderErrorKind::Timeout));
+                    }
+                    if done {
+                        return Ok(Completion { text: full, usage });
                     }
                     line.clear();
                 } else {
@@ -300,6 +325,8 @@ impl OpenAiClient {
 fn handle_line(
     line: &[u8],
     full: &mut String,
+    finished: &mut bool,
+    usage: &mut Option<Usage>,
     sink: &mut dyn FnMut(&str) -> ControlFlow<()>,
 ) -> Result<bool, ProviderError> {
     let line = std::str::from_utf8(line).map_err(|_| bad_response())?;
@@ -308,23 +335,91 @@ fn handle_line(
     };
     let data = data.trim();
     if data == "[DONE]" {
-        return Ok(true);
+        return if *finished && !full.trim().is_empty() {
+            Ok(true)
+        } else {
+            Err(bad_response())
+        };
     }
     if data.is_empty() {
         return Ok(false);
     }
     let value: serde_json::Value = serde_json::from_str(data).map_err(|_| bad_response())?;
+    if !value["error"].is_null() {
+        return Err(bad_response());
+    }
+    if let Some(report) = value.get("usage").filter(|v| !v.is_null()) {
+        let finishes_now = value
+            .get("choices")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|choices| choices.len() == 1 && choices[0]["finish_reason"] == "stop");
+        if usage.is_some() || (!*finished && !finishes_now) {
+            return Err(bad_response());
+        }
+        let input_tokens = report
+            .get("prompt_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(bad_response)?;
+        let output_tokens = report
+            .get("completion_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(bad_response)?;
+        let total_tokens = match report.get("total_tokens") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or_else(bad_response)?),
+        };
+        if input_tokens.checked_add(output_tokens).is_none()
+            || total_tokens
+                .is_some_and(|total| input_tokens.checked_add(output_tokens) != Some(total))
+        {
+            return Err(bad_response());
+        }
+        *usage = Some(Usage {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+        });
+    }
     let choices = value
         .get("choices")
         .and_then(serde_json::Value::as_array)
-        .filter(|c| !c.is_empty())
         .ok_or_else(bad_response)?;
+    if choices.is_empty() {
+        return if value.get("usage").is_some_and(|v| !v.is_null()) {
+            Ok(false)
+        } else {
+            Err(bad_response())
+        };
+    }
+    if choices.len() != 1
+        || *finished
+        || !choices[0]["error"].is_null()
+        || choices[0]
+            .get("index")
+            .is_some_and(|v| v.as_u64() != Some(0))
+    {
+        return Err(bad_response());
+    }
     let delta = choices[0]
         .get("delta")
         .and_then(serde_json::Value::as_object)
         .ok_or_else(bad_response)?;
+    if delta
+        .get("role")
+        .is_some_and(|v| !v.is_null() && v.as_str() != Some("assistant"))
+        || ["tool_calls", "function_call", "refusal"]
+            .iter()
+            .any(|key| delta.get(*key).is_some_and(|v| !v.is_null()))
+    {
+        return Err(bad_response());
+    }
+    match choices[0].get("finish_reason") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(value) if value.as_str() == Some("stop") => *finished = true,
+        Some(_) => return Err(bad_response()),
+    }
     let text = match delta.get("content") {
-        None | Some(serde_json::Value::Null) => return Ok(false),
+        None | Some(serde_json::Value::Null) => "",
         Some(serde_json::Value::String(s)) => s.as_str(),
         Some(_) => return Err(bad_response()),
     };
@@ -376,3 +471,36 @@ fn map_ureq_error(err: ureq::Error) -> ProviderError {
 
 #[cfg(test)]
 mod tls_tests;
+
+fn payload(model: &str, messages: &[Message]) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "stream": true,
+        "messages": messages.iter().map(|m| match m {
+            Message::System(t) => serde_json::json!({"role": "system", "content": t}),
+            Message::Assistant(t) => serde_json::json!({"role": "assistant", "content": t}),
+            Message::User(t) => serde_json::json!({"role": "user", "content": t}),
+            Message::Tool { id, text } => serde_json::json!({"role": "tool", "tool_call_id": id, "content": text}),
+        }).collect::<Vec<_>>(),
+    })
+}
+
+#[test]
+fn prior_reply_keeps_its_role_when_serialized() {
+    let request = payload(
+        "sample",
+        &[
+            Message::User("first".into()),
+            Message::Assistant("reply".into()),
+            Message::User("next".into()),
+        ],
+    );
+    assert_eq!(
+        request["messages"],
+        serde_json::json!([
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":"reply"},
+            {"role":"user","content":"next"}
+        ])
+    );
+}

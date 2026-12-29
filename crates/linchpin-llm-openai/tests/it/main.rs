@@ -57,6 +57,7 @@ fn http_response(status: &str, body: &str) -> Vec<u8> {
 fn sse_body() -> String {
     "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n\
      data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n\
+     data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
      data: [DONE]\n\n"
         .to_owned()
 }
@@ -161,6 +162,7 @@ fn role_only_and_null_content_chunks_are_ok() {
     let body = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n\
                 data: {\"choices\":[{\"delta\":{\"content\":null}}]}\n\n\
                 data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
+                data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
                 data: [DONE]\n\n";
     let port = serve_once(http_response("200 OK", body), Arc::new(AtomicUsize::new(0)));
     assert_eq!(
@@ -323,4 +325,183 @@ fn https_bad_key_or_model_is_rejected_without_echo() {
             .unwrap();
         assert!(!format!("{err} {err:?}").contains("sk-test"));
     }
+}
+
+#[test]
+fn done_does_not_validate_an_interrupted_or_filtered_answer() {
+    for reason in ["length", "content_filter", "error", "tool_calls"] {
+        let body = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}},\"finish_reason\":\"{reason}\"}}]}}\n\ndata: [DONE]\n\n"
+        );
+        assert_eq!(err_for_body(&body), ProviderErrorKind::BadResponse);
+    }
+}
+
+#[test]
+fn stop_and_done_are_both_required_and_choices_must_agree() {
+    for body in [
+        "data: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{}},{\"delta\":{}}]}\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[{\"index\":1,\"delta\":{}}]}\n\ndata: [DONE]\n\n",
+        "data: {\"error\":{\"message\":\"secret\"},\"choices\":[]}\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{\"role\":\"user\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{}]},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"  \"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    ] {
+        assert_eq!(err_for_body(body), ProviderErrorKind::BadResponse, "{body}");
+    }
+}
+
+#[test]
+fn optional_provider_usage_is_returned_only_on_completion() {
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n\
+                data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}\n\n\
+                data: [DONE]\n\n";
+    let port = serve_once(http_response("200 OK", body), Arc::new(AtomicUsize::new(0)));
+    let response = client(port)
+        .complete_with_usage(&[], &mut |_| ControlFlow::Continue(()))
+        .unwrap();
+    assert_eq!(response.text, "ok");
+    let usage = response.usage.unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+        (12, 3, Some(15))
+    );
+
+    let port = serve_once(
+        http_response("200 OK", &sse_body()),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    assert_eq!(
+        client(port)
+            .complete_with_usage(&[], &mut |_| ControlFlow::Continue(()))
+            .unwrap()
+            .usage,
+        None
+    );
+
+    for body in [
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":1}}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":\"2\"}}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":4}}\n\n",
+        "data: {\"choices\":[]}\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n",
+    ] {
+        assert_eq!(err_for_body(body), ProviderErrorKind::BadResponse, "{body}");
+    }
+}
+
+#[test]
+fn opt_in_usage_is_requested_in_the_provider_payload() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let (connection, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(connection);
+        let mut len = 0;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; len];
+        reader.read_exact(&mut body).unwrap();
+        reader
+            .get_mut()
+            .write_all(&http_response("200 OK", &sse_body()))
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+    });
+    client(port)
+        .complete_with_usage(&[], &mut |_| ControlFlow::Continue(()))
+        .unwrap();
+    assert_eq!(
+        server.join().unwrap()["stream_options"]["include_usage"],
+        true
+    );
+}
+
+#[test]
+fn stalled_stream_times_out() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut connection, _) = listener.accept().unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = [0; 4096];
+        let _ = connection.read(&mut request);
+        connection
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        thread::sleep(Duration::from_millis(300));
+    });
+    let config = ClientConfig {
+        read_timeout: Duration::from_millis(50),
+        ..Default::default()
+    };
+    let client = LocalAiClient::new(&format!("http://{address}"), "m", config).unwrap();
+    assert_eq!(
+        client
+            .complete(&[], &mut |_| ControlFlow::Continue(()))
+            .unwrap_err()
+            .kind,
+        ProviderErrorKind::Timeout
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn steady_stream_still_obeys_total_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut connection, _) = listener.accept().unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = [0; 4096];
+        let _ = connection.read(&mut request);
+        connection
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        for _ in 0..40 {
+            if connection
+                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
+                .is_err()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let config = ClientConfig {
+        read_timeout: Duration::from_millis(160),
+        ..Default::default()
+    };
+    let client = LocalAiClient::new(&format!("http://{address}"), "m", config).unwrap();
+    assert_eq!(
+        client
+            .complete(&[], &mut |_| ControlFlow::Continue(()))
+            .unwrap_err()
+            .kind,
+        ProviderErrorKind::Timeout
+    );
+    server.join().unwrap();
 }
