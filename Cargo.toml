@@ -44,7 +44,7 @@ quick-xml = { version = "=0.42.0", default-features = false }
 webm-iterable = "=0.7.1"
 opus-rs = { git = "https://github.com/restsend/opus-rs", rev = "9a0bf4246f8f3a912ec0694fa0e0cd383881c851" }
 hound = { version = "=3.5.1", default-features = false }
-# ONNX Runtime bindings for the default-off doc-convert `ocr-indra` feature.
+# ONNX Runtime bindings for the default-off doc-convert `ocr` feature.
 # The caller supplies the shared library as a path. The default features, which
 # download a prebuilt library at build time, stay off.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }

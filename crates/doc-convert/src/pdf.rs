@@ -211,6 +211,7 @@ pub(crate) fn finish(
         markdown,
         pages,
         dropped,
+        ocr_engine: None,
     })
 }
 

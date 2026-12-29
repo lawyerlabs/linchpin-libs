@@ -45,9 +45,15 @@ fn open(input: &[u8], options: &ParseOptions) -> Result<Document, ConvertError> 
         .map_err(|e| ConvertError::Engine(e.to_string()))
 }
 
+/// The text of one picture, and the reasons to check it.
+pub(crate) struct PictureText {
+    pub markdown: String,
+    pub notes: Vec<String>,
+}
+
 /// Reads the text of one picture. `None` means that it is too small to hold
 /// document text.
-pub(crate) type ReadPicture<'a> = &'a mut dyn FnMut(&[u8]) -> Result<Option<String>, String>;
+pub(crate) type ReadPicture<'a> = &'a mut dyn FnMut(&[u8]) -> Result<Option<PictureText>, String>;
 
 /// Convert a DOCX. DOCX bounds come from [`docx_limits`]; the caller checks
 /// the input size. Without `read_picture`, pictures get a dropped note.
@@ -79,10 +85,13 @@ pub(crate) fn convert_docx(
                     .ok_or_else(|| "its data is damaged".to_owned())
                     .and_then(&mut *read)
                 {
-                    Ok(Some(text)) => match block(text, Provenance::Ocr) {
-                        Some(block) => blocks.push(block),
-                        None => messages.push("a picture produced no OCR text".to_owned()),
-                    },
+                    Ok(Some(text)) => {
+                        messages.extend(text.notes);
+                        match block(text.markdown, Provenance::Ocr) {
+                            Some(block) => blocks.push(block),
+                            None => messages.push("a picture produced no OCR text".to_owned()),
+                        }
+                    }
                     Ok(None) => {}
                     Err(e) => messages.push(format!("a picture could not be read: {e}")),
                 }
@@ -128,6 +137,7 @@ pub(crate) fn convert_docx(
                 message,
             })
             .collect(),
+        ocr_engine: None,
     })
 }
 

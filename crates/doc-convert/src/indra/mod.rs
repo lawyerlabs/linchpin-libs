@@ -1,5 +1,5 @@
 //! The Indra Tiny engine: it reads one page image and gives its lines, blocks,
-//! tables and confidence (feature `ocr-indra`).
+//! tables, confidence and the reasons to check it (feature `ocr`).
 //!
 //! This is a Rust port of the page pipeline of `indra-ocr` 1.3.1
 //! (Apache-2.0); see `ATTRIBUTION.md`. The models run on ONNX Runtime. The
@@ -24,11 +24,12 @@ mod geometry;
 mod model;
 mod order;
 mod raster;
+mod review;
 mod table;
 mod text;
 mod verify;
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use image::DynamicImage;
 use ort::session::Session;
@@ -41,30 +42,22 @@ use self::raster::{Border, Gray, rotation};
 use self::table::Table;
 use self::text::{Line, Vocabulary};
 use self::verify::Verifier;
+use crate::ocr::{ReadLine, Reading};
 use crate::{Bbox, ConvertError};
 
+/// The name and the version of the engine and its models.
+pub(crate) const NAME: &str = "Indra Tiny 3ad0f39b22b2";
+
 /// The largest page image, in pixels: A3 at 600 dpi is 70 million.
-const MAX_PIXELS: usize = 100_000_000;
+const MAX_PIXELS: u64 = 100_000_000;
 /// Below this probability, the page is read in each direction to find its turn.
 const SURE_TURN: f32 = 0.95;
 /// The number of lines that are read to check a turn.
 const TURN_LINES: usize = 8;
 
-/// Where the engine finds its files. Nothing is downloaded.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndraConfig {
-    /// The ONNX Runtime shared library, version 1.19 or later. A process can
-    /// load one library only.
-    pub runtime_library: PathBuf,
-    /// The directory with the files of `datalab-to/indra-tiny`.
-    pub model_dir: PathBuf,
-    /// The number of processor threads for the models.
-    pub threads: usize,
-}
-
 /// What a block of a page is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Label {
+pub(crate) enum Label {
     Text,
     SectionHeader,
     PageHeader,
@@ -93,57 +86,8 @@ impl Label {
     ];
 }
 
-/// One line of text.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IndraLine {
-    /// Empty if the engine found a line here but could not read it.
-    pub text: String,
-    /// In image pixels, with the origin at the top left.
-    pub bbox: Bbox,
-    pub confidence: f32,
-}
-
-/// Lines that belong together.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IndraBlock {
-    pub label: Label,
-    pub lines: Vec<IndraLine>,
-    /// Empty if no line of the block could be read. A table is HTML.
-    pub markdown: String,
-}
-
-/// What the engine read on a page.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IndraPage {
-    /// In reading order.
-    pub blocks: Vec<IndraBlock>,
-    /// How far the content of the image is turned counter-clockwise: 0, 90,
-    /// 180 or 270 degrees.
-    pub rotation: u16,
-    /// The angle in degrees, counter-clockwise, that made the lines level.
-    pub skew: f32,
-}
-
-impl IndraPage {
-    pub fn markdown(&self) -> String {
-        let parts: Vec<&str> = self
-            .blocks
-            .iter()
-            .map(|b| b.markdown.as_str())
-            .filter(|m| !m.is_empty())
-            .collect();
-        parts.join("\n\n")
-    }
-
-    /// The number of lines that were found but not read.
-    pub fn unread_lines(&self) -> usize {
-        let lines = self.blocks.iter().flat_map(|b| &b.lines);
-        lines.filter(|line| line.text.trim().is_empty()).count()
-    }
-}
-
 /// The loaded models.
-pub struct IndraEngine {
+pub(crate) struct Engine {
     detector: Session,
     recognizer: Session,
     orientation: Session,
@@ -155,10 +99,11 @@ pub struct IndraEngine {
     detector_side: usize,
 }
 
-impl IndraEngine {
-    /// Load the ONNX Runtime library and the models.
-    pub fn load(config: &IndraConfig) -> Result<Self, ConvertError> {
-        let files = ModelFiles::open(&config.runtime_library, &config.model_dir, config.threads)?;
+impl Engine {
+    /// Load the ONNX Runtime library and the models. A process can load one
+    /// library only.
+    pub fn load(library: &Path, models: &Path, threads: usize) -> Result<Self, ConvertError> {
+        let files = ModelFiles::open(library, models, threads)?;
         let meta: Value = serde_json::from_slice(&files.bytes("meta.json")?).map_err(engine_err)?;
         let bad = || engine_err("meta.json does not have the expected fields");
         let detector_side = meta["det_long_side"]
@@ -185,18 +130,8 @@ impl IndraEngine {
     }
 
     /// Read one page image.
-    pub fn read(&mut self, image: &DynamicImage) -> Result<IndraPage, ConvertError> {
-        let (w, h) = (image.width() as usize, image.height() as usize);
-        if w == 0 || h == 0 {
-            return Err(ConvertError::Malformed(
-                "the image has no pixels".to_owned(),
-            ));
-        }
-        if w.saturating_mul(h) > MAX_PIXELS {
-            return Err(ConvertError::LimitExceeded {
-                what: format!("an image of {w} x {h} pixels is above the limit of {MAX_PIXELS}"),
-            });
-        }
+    pub fn read(&mut self, image: &DynamicImage) -> Result<Reading, ConvertError> {
+        check_size(image.width(), image.height())?;
         let page = Gray::from_image(image);
         let preview = detect::preview(&page);
         let tilt = detect::tilt(&preview);
@@ -213,25 +148,29 @@ impl IndraEngine {
         let lines = order::tidy(&self.vocabulary, &lines);
         let groups = order::blocks(&mut self.order, &upright.page, &lines)?;
         let blocks = self.blocks(&upright.page, &lines, groups)?;
-        Ok(IndraPage {
-            blocks: blocks
-                .into_iter()
-                .map(|(group, markdown)| IndraBlock {
-                    label: group.label,
-                    markdown,
-                    lines: group
-                        .lines
-                        .iter()
-                        .map(|&i| IndraLine {
-                            text: lines[i].text.clone(),
-                            bbox: upright.on_image(&lines[i].bbox),
-                            confidence: lines[i].confidence,
-                        })
-                        .collect(),
+        let (page, groups): (&Gray, Vec<&Group>) = (
+            &upright.page,
+            blocks.iter().map(|(group, _)| group).collect(),
+        );
+        Ok(Reading {
+            doubts: review::doubts(page.w, page.h, &lines, &groups),
+            lines: groups
+                .iter()
+                .flat_map(|group| &group.lines)
+                .map(|&i| &lines[i])
+                .filter(|line| !line.text.trim().is_empty())
+                .map(|line| ReadLine {
+                    text: line.text.clone(),
+                    bbox: upright.on_image(&line.bbox),
+                    confidence: line.confidence,
                 })
                 .collect(),
-            rotation: turn as u16 * 90,
-            skew: upright.tilt as f32,
+            markdown: blocks
+                .iter()
+                .map(|(_, markdown)| markdown.as_str())
+                .filter(|markdown| !markdown.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
         })
     }
 
@@ -330,6 +269,23 @@ impl IndraEngine {
             .collect();
         Ok((Some(table::from_positions(&cells)), false))
     }
+}
+
+/// Refuse an image that is empty or too large. A caller can check the size
+/// before it decodes the image.
+pub(crate) fn check_size(w: u32, h: u32) -> Result<(), ConvertError> {
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels == 0 {
+        return Err(ConvertError::Malformed(
+            "the image has no pixels".to_owned(),
+        ));
+    }
+    if pixels > MAX_PIXELS {
+        return Err(ConvertError::LimitExceeded {
+            what: format!("an image of {w} x {h} pixels is above the limit of {MAX_PIXELS}"),
+        });
+    }
+    Ok(())
 }
 
 fn markdown(lines: &[Line], group: &Group) -> String {
@@ -460,29 +416,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn a_page_without_text_has_no_markdown() {
-        let page = IndraPage {
-            blocks: vec![IndraBlock {
-                label: Label::Text,
-                lines: vec![IndraLine {
-                    text: String::new(),
-                    bbox: Bbox {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 9.0,
-                        height: 9.0,
-                    },
-                    confidence: 0.2,
-                }],
-                markdown: String::new(),
-            }],
-            rotation: 0,
-            skew: 0.0,
-        };
-        assert_eq!(page.markdown(), "");
-        assert_eq!(page.unread_lines(), 1);
     }
 }
