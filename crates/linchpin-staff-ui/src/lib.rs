@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod conversation;
 mod icons;
 mod ui;
 

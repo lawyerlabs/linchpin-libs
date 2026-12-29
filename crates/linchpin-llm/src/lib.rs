@@ -15,6 +15,7 @@ use std::time::Duration;
 pub enum Message {
     System(String),
     User(String),
+    Assistant(String),
     Tool { id: String, text: String },
 }
 

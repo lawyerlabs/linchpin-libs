@@ -1,0 +1,12 @@
+[package]
+name = "linchpin-chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Bounded, in-memory chat exchanges and guarded provider requests."
+
+[dependencies]
+linchpin-llm = { path = "../linchpin-llm" }
+linchpin-guard = { path = "../linchpin-guard" }

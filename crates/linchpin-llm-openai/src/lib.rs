@@ -229,15 +229,7 @@ impl OpenAiClient {
         messages: &[Message],
         sink: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<String, ProviderError> {
-        let payload = serde_json::json!({
-            "model": self.model,
-            "stream": true,
-            "messages": messages.iter().map(|m| match m {
-                Message::System(t) => serde_json::json!({"role": "system", "content": t}),
-                Message::User(t) => serde_json::json!({"role": "user", "content": t}),
-                Message::Tool { id, text } => serde_json::json!({"role": "tool", "tool_call_id": id, "content": text}),
-            }).collect::<Vec<_>>(),
-        });
+        let payload = payload(&self.model, messages);
         let url = format!("{}/v1/chat/completions", self.base_url);
         let mut request = self.agent.post(&url).header("Accept", "text/event-stream");
         if let Some(authorization) = &self.authorization {
@@ -376,3 +368,36 @@ fn map_ureq_error(err: ureq::Error) -> ProviderError {
 
 #[cfg(test)]
 mod tls_tests;
+
+fn payload(model: &str, messages: &[Message]) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "stream": true,
+        "messages": messages.iter().map(|m| match m {
+            Message::System(t) => serde_json::json!({"role": "system", "content": t}),
+            Message::Assistant(t) => serde_json::json!({"role": "assistant", "content": t}),
+            Message::User(t) => serde_json::json!({"role": "user", "content": t}),
+            Message::Tool { id, text } => serde_json::json!({"role": "tool", "tool_call_id": id, "content": text}),
+        }).collect::<Vec<_>>(),
+    })
+}
+
+#[test]
+fn prior_reply_keeps_its_role_when_serialized() {
+    let request = payload(
+        "sample",
+        &[
+            Message::User("first".into()),
+            Message::Assistant("reply".into()),
+            Message::User("next".into()),
+        ],
+    );
+    assert_eq!(
+        request["messages"],
+        serde_json::json!([
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":"reply"},
+            {"role":"user","content":"next"}
+        ])
+    );
+}

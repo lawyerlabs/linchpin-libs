@@ -13,6 +13,7 @@ Shared Rust crates for Linchpin apps (`lawyerlabs/linchpin-client`).
 | [`csv-record`](crates/csv-record) | Strict, bounded CSV parser that returns physical line ranges. |
 | [`doc-convert`](crates/doc-convert) | Offline PDF and DOCX to Markdown conversion, with layout regions. OCR is an optional feature. |
 | [`linchpin-content-line`](crates/linchpin-content-line) | Syntax parser for iCalendar and vCard content lines. |
+| [`linchpin-chat`](crates/linchpin-chat) | In-memory completed exchanges and bounded, guarded requests. |
 | [`linchpin-guard`](crates/linchpin-guard) | Fail-closed pipeline that passes, rewrites or refuses AI requests before a model call. |
 | [`linchpin-llm`](crates/linchpin-llm) | Shared request, response and error types for LLM providers. |
 | [`linchpin-llm-openai`](crates/linchpin-llm-openai) | OpenAI-compatible client. Plain HTTP to loopback only; verified HTTPS, with an optional API key, to any host. |
