@@ -1,5 +1,5 @@
 //! Two independent consumers. Print observations only, never messages or IDs.
-use linchpin_chat::{Attempt, Error, Evidence, Outcome, Phase, Session, TokenBudget, Turn};
+use linchpin_chat::{Attempt, Error, Event, Evidence, Outcome, Phase, Session, TokenBudget, Turn};
 use linchpin_guard::Pipeline;
 use linchpin_llm::{Completion, Message};
 use serde_json::json;
@@ -17,6 +17,18 @@ fn main() {
         "How long is half an hour?",
         "Thirty minutes [1].",
     );
+}
+
+fn observation(event: Event) -> serde_json::Value {
+    let kind = match event.phase {
+        Phase::Started => "started",
+        Phase::Progress => "progress",
+        Phase::Completed => "completed",
+        Phase::Cancelled => "cancelled",
+        Phase::Failed => "failed",
+        Phase::Refused => "refused",
+    };
+    json!({"run":event.run,"sequence":event.sequence,"kind":kind})
 }
 
 fn exercise(scenario: &str, text: &str, question: &str, answer: &str) {
@@ -50,7 +62,13 @@ fn exercise(scenario: &str, text: &str, question: &str, answer: &str) {
         },
     };
     let mut calls = Vec::new();
-    let Attempt::Dispatch { request, .. } = session.begin(&turn, &guard).unwrap() else {
+    let initial = session.revision();
+    let Attempt::Dispatch {
+        request,
+        started: begin,
+        ..
+    } = session.begin(&turn, &guard).unwrap()
+    else {
         panic!()
     };
     calls.push(request.messages);
@@ -62,6 +80,7 @@ fn exercise(scenario: &str, text: &str, question: &str, answer: &str) {
     };
     let first = session.finish(request.run, reply()).unwrap();
     assert_eq!(first.phase, Phase::Completed);
+    let committed = session.revision();
     assert!(matches!(session.begin(&turn,&guard),Ok(Attempt::Replay(event)) if event==first));
     turn.question = "Altered";
     assert!(matches!(session.begin(&turn, &guard), Err(Error::Conflict)));
@@ -96,20 +115,19 @@ fn exercise(scenario: &str, text: &str, question: &str, answer: &str) {
     let body: serde_json::Value = serde_json::from_str(payload).unwrap();
     assert_eq!(body["evidence"][0]["text"], text);
     assert_eq!(body["question"], turn.question);
-    session.progress(request.run).unwrap();
-    assert_eq!(
-        session
-            .finish(request.run, Outcome::Cancelled)
-            .unwrap()
-            .phase,
-        Phase::Cancelled
-    );
+    let progress = session.progress(request.run).unwrap();
+    let cancelled = session.finish(request.run, Outcome::Cancelled).unwrap();
+    assert_eq!(cancelled.phase, Phase::Cancelled);
     assert!(stop.requested());
     assert_eq!(session.finish(request.run, reply()), Err(Error::Stale));
     assert_eq!(session.revision(), 1);
     println!(
         "{}",
         json!({
+            "version":1,
+            "revisions":[initial,committed,session.revision()],
+            "events":([begin,first,started,progress,cancelled].map(observation)),
+            "skipped":["host_authorization","live_provider","browser"],
             "scenario":scenario,"provider_calls":calls.len(),"replay":"same_run","altered":"conflict",
             "cancel":"cancelled","late_completion":"rejected","evidence_role":"user",
             "history_roles":["user","assistant","user"],"input_tokens":started.input_tokens,

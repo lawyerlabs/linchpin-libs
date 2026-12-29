@@ -24,3 +24,5 @@ Run these offline from the workspace root. The second example records dispatches
 cargo run -q --offline --locked -p linchpin-chat --example manual
 cargo run -q --offline --locked -p linchpin-chat --example conformance
 ```
+
+Each v1 observation includes the conversation revision before dispatch and after each terminal outcome, the actual ordered events (run, sequence and kind), and checks outside this example's scope. Replays and rejected late completions emit no new events. Record the checkout revision alongside the output when comparing builds.
