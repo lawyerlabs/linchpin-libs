@@ -5,6 +5,13 @@
 Licensed under either of Apache-2.0 (`LICENSE-APACHE`) or MIT (`LICENSE-MIT`),
 at your option.
 
+## Staff UI catalogue
+
+The staff UI renderers, decorative line icons, and original tests were
+imported from Linchpin Client under MIT or Apache-2.0, at your option.
+Copyright (c) 2026 LawyerLabs Inc. and the Linchpin contributors.
+Copyright (c) 2026 ArtCraft Team and the WordCraft contributors.
+
 ## Third-party crates
 
 This workspace links third-party Rust crates. The full list, with version,
