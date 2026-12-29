@@ -9,7 +9,9 @@ mod icons;
 mod ui;
 
 pub use icons::{Icon, Tone, counted_heading, icon, state_html};
-pub use ui::{Button, Column, Editor, Message, action_label, edit_table, empty, field, table};
+pub use ui::{
+    Button, Column, Editor, Message, action_label, edit_table, empty, field, mixed_table, table,
+};
 
 /// Escape plain text for HTML text or a quoted attribute value.
 pub fn html_escape(s: &str) -> String {

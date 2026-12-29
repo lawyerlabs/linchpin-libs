@@ -229,7 +229,7 @@ pub fn table(
     columns: &[Column],
     rows: impl IntoIterator<Item = Vec<String>>,
 ) -> String {
-    render(label, columns, rows.into_iter().map(|cells| (cells, None)))
+    mixed_table(label, columns, rows.into_iter().map(|cells| (cells, None)))
 }
 
 /// A list where **Edit** in a row opens the fields of the item below that row. The fields are in the page also when
@@ -239,7 +239,7 @@ pub fn edit_table(
     columns: &[Column],
     rows: impl IntoIterator<Item = (Vec<String>, Editor)>,
 ) -> String {
-    render(
+    mixed_table(
         label,
         columns,
         rows.into_iter()
@@ -254,7 +254,9 @@ pub struct Editor {
     pub open: bool,
 }
 
-fn render(
+/// A list with read-only and editable rows. Use `None` for a read-only row.
+/// Cell values and editor fields are finished HTML.
+pub fn mixed_table(
     label: &str,
     columns: &[Column],
     rows: impl Iterator<Item = (Vec<String>, Option<Editor>)>,
@@ -445,6 +447,26 @@ mod tests {
             "{body}"
         );
         assert_eq!(body.matches("<details class=\"row-edit\" open>").count(), 1);
+    }
+
+    #[test]
+    fn a_mixed_table_has_edit_controls_only_for_editable_rows() {
+        let columns = [Column::Name("Name"), Column::Actions("Actions")];
+        let rows = [
+            (vec!["Uneditable".into(), String::new()], None),
+            (
+                vec!["Editable".into(), String::new()],
+                Some(Editor {
+                    name: "Editable".into(),
+                    fields: "<input>".into(),
+                    open: false,
+                }),
+            ),
+        ];
+        let html = mixed_table("h", &columns, rows.into_iter());
+        assert!(html.contains("Uneditable"));
+        assert!(html.contains("aria-label=\"Edit Editable\""));
+        assert_eq!(html.matches("class=\"row-editor\"").count(), 1);
     }
 
     /// `display: grid` drops the meaning of table elements, so each one has its role.
