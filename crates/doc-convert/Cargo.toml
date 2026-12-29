@@ -11,8 +11,27 @@ description = "Offline PDF and DOCX to Markdown conversion with layout regions. 
 pdf_oxide = { workspace = true }
 office_oxide = { workspace = true }
 image = { workspace = true, optional = true, features = ["png", "jpeg"] }
+ort = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+unicode-normalization = { workspace = true, optional = true }
+unicode-properties = { workspace = true, optional = true }
 
 [features]
 # L2: OCR via pdf_oxide's pure-Rust tract backend. Models are supplied by
 # the caller as file paths; this crate never downloads anything.
 ocr = ["pdf_oxide/ocr-tract", "dep:image"]
+# The Indra Tiny engine on ONNX Runtime. The caller supplies the shared library
+# and the models as file paths. Not used by `convert_with_ocr` yet.
+ocr-indra = [
+    "dep:image",
+    "dep:ort",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:unicode-normalization",
+    "dep:unicode-properties",
+]
+
+[[example]]
+name = "indra"
+required-features = ["ocr-indra"]
