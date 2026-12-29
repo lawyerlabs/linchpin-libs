@@ -241,3 +241,5 @@ fn parse_response_maps_error_and_missing_result() {
         Err(ClientError::Unavailable(_))
     ));
 }
+
+mod tools;
