@@ -1,0 +1,11 @@
+# OpenAI-compatible streaming
+
+`complete` streams text to the supplied callback and returns the full text only after an explicit `stop` finish reason and `[DONE]`. EOF, malformed or inconsistent frames, errors, a non-stop reason and an unfinished generation return an error. The same rules apply to the OpenRouter adapter. A callback can see partial text before an error, so a host that requires review must buffer it and discard it on failure or cancellation. The adapter does not validate citations or authorize disclosure.
+
+Existing synthetic providers that sent only a content chunk followed by `[DONE]` need a stop chunk before the terminator. For example, add `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}` as its own event. A real provider without an explicit stop is refused. Qualify each model endpoint before switching a host to this version.
+
+`complete_with_usage` requests `stream_options.include_usage` and returns `Completion { text, usage }`. If the provider sends no usage, `usage` is `None`. A usage report carries the provider's `prompt_tokens`, `completion_tokens`, and optional `total_tokens`, as reported. The adapter does not infer a count, price, or model context limit. `complete` keeps the existing request shape for servers without support for that option.
+
+The `read_timeout` in `ClientConfig` bounds the whole operation, including connection and streaming, as well as each read and write. The connect timeout can impose a shorter connection limit. The adapter checks the deadline after each callback. It cannot preempt a callback while the callback is running. A callback returning `ControlFlow::Break` cancels when a text chunk is delivered. Cancellation cannot interrupt a blocked read before its timeout. The host must suppress any late answer.
+
+Messages preserve their declared roles. A `Message::Tool` contains a tool call ID and is appropriate only after a matching tool invocation in a provider-compatible conversation. The current message enum cannot encode assistant tool calls. Do not use this role to carry document evidence. Hosts using a synthetic source as a tool message must migrate to the shared evidence assembly before supplying live documents.

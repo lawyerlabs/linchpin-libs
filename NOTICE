@@ -90,3 +90,7 @@ linchpin-plugin-contract uses LawyerLabs' MIT OR Apache-2.0 firm-app validator
 and approval matching code. Its dependency licenses, including ring's
 Apache-2.0 and ISC terms, are listed in
 crates/linchpin-plugin-contract/ATTRIBUTION.md.
+
+`linchpin-chat` uses serde_json 1.0.157 and sha2 0.11.3 (MIT OR Apache-2.0)
+and optionally tokenizers 0.22.2 (Apache-2.0). See
+[chat attribution](crates/linchpin-chat/ATTRIBUTION.md) for sources.

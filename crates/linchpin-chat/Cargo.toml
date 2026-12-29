@@ -10,3 +10,9 @@ description = "Bounded, in-memory chat exchanges and guarded provider requests."
 [dependencies]
 linchpin-llm = { path = "../linchpin-llm" }
 linchpin-guard = { path = "../linchpin-guard" }
+serde_json.workspace = true
+sha2.workspace = true
+tokenizers = { workspace = true, optional = true }
+
+[dev-dependencies]
+linchpin-llm-openai = { path = "../linchpin-llm-openai" }
