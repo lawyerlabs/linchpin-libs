@@ -82,3 +82,23 @@ fn prior_reply_keeps_its_role_when_serialized() {
         ])
     );
 }
+
+#[test]
+fn unreachable_endpoint_is_unavailable_not_panic() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let client =
+        OpenRouterClient(OpenAiClient::new(&address, "sample", ClientConfig::default()).unwrap());
+    let server = std::thread::spawn(move || {
+        let (connection, _) = listener.accept().unwrap();
+        drop(connection);
+    });
+    let error = client
+        .complete(&[Message::User("hi".into())], &mut |_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap_err();
+    server.join().unwrap();
+    assert_eq!(error.kind, linchpin_llm::ProviderErrorKind::Unavailable);
+}
