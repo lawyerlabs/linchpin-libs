@@ -6,22 +6,20 @@
 //! "unredacted" or "approximate" belongs to the consuming app.
 //!
 //! L1 scope: native text-layer PDF and DOCX conversion. The `ocr`
-//! feature adds scanned-PDF and PNG/JPEG support with caller-supplied
-//! model paths; without it those inputs are reported as
+//! feature adds scanned-PDF and PNG/JPEG support with a caller-supplied
+//! ONNX Runtime library and models; without it those inputs are reported as
 //! [`ConvertError::Unsupported`]. No network access, no model downloads.
 
 #![forbid(unsafe_code)]
 
 mod docx;
-#[cfg(feature = "ocr-indra")]
+#[cfg(feature = "ocr")]
 mod indra;
 #[cfg(feature = "ocr")]
 mod ocr;
 mod pdf;
 
 pub use docx::docx_limits;
-#[cfg(feature = "ocr-indra")]
-pub use indra::{IndraBlock, IndraConfig, IndraEngine, IndraLine, IndraPage, Label};
 #[cfg(feature = "ocr")]
 pub use ocr::{OcrConfig, convert_with_ocr};
 pub use pdf::{MIN_OCR_PIXEL_AREA, pdf_options};
@@ -116,7 +114,7 @@ pub(crate) fn block(markdown: String, provenance: Provenance) -> Option<Block> {
 }
 
 /// A fact about content that was not converted (empty page, unread image,
-/// deleted text). Never hidden: callers surface these to the user.
+/// deleted text), or a reason to check OCR text (two pages in one image). Never hidden: callers surface these to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
     pub page: Option<usize>,
@@ -133,6 +131,9 @@ pub struct Conversion {
     pub markdown: String,
     pub pages: Vec<Page>,
     pub dropped: Vec<Note>,
+    /// The name and version of the engine that read the OCR text. `None` if no
+    /// text comes from OCR.
+    pub ocr_engine: Option<&'static str>,
 }
 
 /// Conversion bounds. Defaults are sized for a single firm document,
