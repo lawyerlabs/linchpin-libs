@@ -257,7 +257,7 @@ impl OpenAiClient {
             // newline-free body is rejected as TooLarge without waiting
             // for EOF or allocating unboundedly.
             let remaining = self.config.max_response_bytes.saturating_sub(total);
-            let allowance = (remaining + 1).clamp(1, 8192);
+            let allowance = remaining.saturating_add(1).min(8192);
             let mut chunk = vec![0u8; allowance];
             let n = reader
                 .by_ref()
@@ -311,6 +311,14 @@ fn handle_line(
         .and_then(serde_json::Value::as_array)
         .filter(|c| !c.is_empty())
         .ok_or_else(bad_response)?;
+    // [DONE] closes the transport even when generation stopped prematurely.
+    if !value["error"].is_null()
+        || !choices[0]["error"].is_null()
+        || (!choices[0]["finish_reason"].is_null()
+            && choices[0]["finish_reason"].as_str() != Some("stop"))
+    {
+        return Err(bad_response());
+    }
     let delta = choices[0]
         .get("delta")
         .and_then(serde_json::Value::as_object)
