@@ -52,3 +52,9 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 # Text features of the Indra Tiny models. Both are already in the lock file.
 unicode-normalization = { version = "=0.1.26", default-features = false }
 unicode-properties = { version = "=0.1.5", default-features = false, features = ["general-category"] }
+
+# Portable record encryption; filesystem helpers are separately Unix-gated.
+aes-gcm = { version = "=0.11.1", default-features = false }
+getrandom = { version = "=0.3.4", default-features = false }
+zeroize = { version = "=1.9.2", default-features = false }
+tempfile = { version = "=3.27.0", default-features = false }

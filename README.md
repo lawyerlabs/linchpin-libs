@@ -21,7 +21,8 @@ Shared Rust crates for Linchpin apps (`lawyerlabs/linchpin-client`).
 | [`linchpin-llm-openrouter`](crates/linchpin-llm-openrouter) | Cloud client for OpenRouter over HTTPS, with an API key. |
 | [`linchpin-mcp-access`](crates/linchpin-mcp-access) | Fail-closed decision core for MCP session admission. |
 | [`linchpin-mcp-client`](crates/mcp-client) | I/O-free core of an outbound MCP client. The app supplies the transport. |
-| [`linchpin-plugin-contract`](crates/linchpin-plugin-contract) | Shared manifest, digest and wire types for External Plugins. |
+| [`linchpin-plugin-contract`](crates/linchpin-plugin-contract) | Shared wire types, signed first-party app identities, placement and manifest approval. |
+| [`linchpin-sealed-store`](crates/linchpin-sealed-store) | Authenticated record encryption with optional Unix key files, locking and atomic writes. |
 | [`linchpin-stt`](crates/linchpin-stt) | Local batch transcription. Both model backends are optional features. |
 | [`msg-evidence`](crates/msg-evidence) | Experimental, bounded inventory of `.msg` files. |
 | [`xlsx-cells`](crates/xlsx-cells) | Bounded XLSX cell reader. It does not extract a complete workbook. |
