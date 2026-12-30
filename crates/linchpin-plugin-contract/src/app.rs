@@ -20,15 +20,24 @@ pub const SIGNATURE_DOMAIN: &[u8] = b"linchpin-app-plugin-v1\0";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppPlugin {
     Draft,
+    Assistant,
+}
+
+/// Placement of a first-party app in the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppPlacement {
+    Main,
+    RightPanel,
 }
 
 impl AppPlugin {
-    const ALL: [Self; 1] = [Self::Draft];
+    const ALL: [Self; 2] = [Self::Draft, Self::Assistant];
 
     /// Name in the `app` field.
     pub fn name(self) -> &'static str {
         match self {
             Self::Draft => "draft",
+            Self::Assistant => "assistant",
         }
     }
 
@@ -36,6 +45,15 @@ impl AppPlugin {
     pub fn package_id(self) -> &'static str {
         match self {
             Self::Draft => "linchpin.draft",
+            Self::Assistant => "linchpin.assistant",
+        }
+    }
+
+    /// The fixed placement implied by the app identity.
+    pub fn placement(self) -> AppPlacement {
+        match self {
+            Self::Draft => AppPlacement::Main,
+            Self::Assistant => AppPlacement::RightPanel,
         }
     }
 
@@ -50,6 +68,7 @@ pub struct AppManifest {
     app: AppPlugin,
     version: String,
     label: String,
+    manifest_sha256: String,
 }
 
 /// Diagnostics intentionally exclude package content.
@@ -120,11 +139,17 @@ impl AppManifest {
             app,
             version: package.version,
             label: package.label,
+            manifest_sha256: sha256_hex(raw),
         })
     }
 
     pub fn app(&self) -> AppPlugin {
         self.app
+    }
+
+    /// The placement implied by the verified identity.
+    pub fn placement(&self) -> AppPlacement {
+        self.app.placement()
     }
 
     pub fn id(&self) -> &'static str {
@@ -165,7 +190,9 @@ pub fn check_app_approval(
         return Err(ApprovalError::InvalidApproval);
     }
     if approval.package_id != manifest.id()
-        || approval.manifest_sha256 != sha256_hex(manifest_bytes)
+        || approval.manifest_sha256 != manifest.manifest_sha256
+        || manifest_bytes.len() > MAX_MANIFEST_BYTES
+        || manifest.manifest_sha256 != sha256_hex(manifest_bytes)
     {
         return Err(ApprovalError::PackageMismatch);
     }
