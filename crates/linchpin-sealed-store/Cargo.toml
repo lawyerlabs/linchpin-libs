@@ -1,0 +1,24 @@
+[package]
+name = "linchpin-sealed-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Encrypted record primitives and optional Unix file storage helpers"
+
+[features]
+default = []
+unix-filesystem = []
+
+[dependencies]
+aes-gcm = { workspace = true, features = ["aes", "alloc", "zeroize"] }
+getrandom = { workspace = true }
+zeroize = { workspace = true, features = ["alloc"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

@@ -1,6 +1,9 @@
 use linchpin_plugin_contract::{
     App, Manifest, ManifestError,
-    app::{AppManifest, AppManifestError, AppPlugin, SIGNATURE_DOMAIN, check_app_approval},
+    app::{
+        AppManifest, AppManifestError, AppPlacement, AppPlugin, SIGNATURE_DOMAIN,
+        check_app_approval,
+    },
     approval::ApprovalError,
     sha256_hex,
 };
@@ -38,6 +41,7 @@ fn signed_manifest_vectors() {
                     (manifest.app(), manifest.id()),
                     (AppPlugin::Draft, "linchpin.draft")
                 );
+                assert_eq!(manifest.placement(), AppPlacement::Main);
                 "valid".to_owned()
             }
             Err(AppManifestError::BadSignature) => "bad_signature".to_owned(),
@@ -81,13 +85,16 @@ fn external(id: &str, app: &str) -> Vec<u8> {
 }
 
 #[test]
-fn an_external_plugin_can_appear_in_draft_but_cannot_be_draft() {
+fn external_plugins_cannot_claim_reserved_app_identities() {
     let manifest = Manifest::parse(&external("firm.research", "draft")).unwrap();
     assert_eq!(manifest.apps(), [App::Draft]);
-    assert_eq!(
-        Manifest::parse(&external("linchpin.draft", "plugins")).err(),
-        Some(ManifestError::InvalidField("id"))
-    );
+    assert!(Manifest::parse(&external("firm.research", "assistant")).is_err());
+    for id in ["linchpin.draft", "linchpin.assistant"] {
+        assert_eq!(
+            Manifest::parse(&external(id, "plugins")).err(),
+            Some(ManifestError::InvalidField("id"))
+        );
+    }
 }
 
 #[test]
@@ -120,4 +127,71 @@ fn approval_binds_the_exact_signed_bytes() {
         changed[field] = value;
         assert_eq!(check(&changed), Err(expected), "{field}");
     }
+}
+
+#[test]
+fn signed_assistant_identity_fixes_placement_and_requires_exact_approval() {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    let key = Ed25519KeyPair::from_seed_unchecked(&[11; 32]).unwrap();
+    let public_key = key.public_key().as_ref().try_into().unwrap();
+    let verify_assistant = |raw: &[u8]| {
+        let signing_input = [SIGNATURE_DOMAIN, raw].concat();
+        let signature = key.sign(&signing_input);
+        AppManifest::verify(raw, signature.as_ref().try_into().unwrap(), public_key)
+    };
+    let mut package = json!({"schema":2,"type":"app","id":"linchpin.assistant","version":"1.0.0","label":"Assistant","app":"assistant"});
+    let raw = serde_json::to_vec(&package).unwrap();
+    let manifest = verify_assistant(&raw).unwrap();
+    assert_eq!(manifest.app(), AppPlugin::Assistant);
+    assert_eq!(manifest.id(), "linchpin.assistant");
+    assert_eq!(manifest.placement(), AppPlacement::RightPanel);
+    assert_eq!(
+        AppPlugin::from_package_id(manifest.id()),
+        Some(AppPlugin::Assistant)
+    );
+    assert_eq!(
+        Manifest::parse(&raw).err(),
+        Some(ManifestError::AppPluginNotAllowed)
+    );
+
+    let approval = |bytes: &[u8]| {
+        serde_json::to_vec(&json!({
+            "schema":1,"type":"app","package_id":"linchpin.assistant","manifest_sha256":sha256_hex(bytes)
+        })).unwrap()
+    };
+    assert!(check_app_approval(&manifest, &raw, &approval(&raw)).is_ok());
+    assert_eq!(
+        check_app_approval(&manifest, &raw, b""),
+        Err(ApprovalError::InvalidApproval)
+    );
+
+    package["version"] = json!("1.0.1");
+    let newer = serde_json::to_vec(&package).unwrap();
+    let newer_manifest = verify_assistant(&newer).unwrap();
+    assert_eq!(
+        check_app_approval(&newer_manifest, &newer, &approval(&raw)),
+        Err(ApprovalError::PackageMismatch)
+    );
+    assert_eq!(
+        check_app_approval(&newer_manifest, &raw, &approval(&raw)),
+        Err(ApprovalError::PackageMismatch)
+    );
+    let signature = key.sign(&[SIGNATURE_DOMAIN, raw.as_slice()].concat());
+    assert_eq!(
+        AppManifest::verify(&newer, signature.as_ref().try_into().unwrap(), public_key),
+        Err(AppManifestError::BadSignature)
+    );
+
+    package["id"] = json!("linchpin.draft");
+    assert_eq!(
+        verify_assistant(&serde_json::to_vec(&package).unwrap()),
+        Err(AppManifestError::InvalidField("id"))
+    );
+    package["id"] = json!("linchpin.assistant");
+    package["placement"] = json!("main");
+    assert!(matches!(
+        verify_assistant(&serde_json::to_vec(&package).unwrap()),
+        Err(AppManifestError::InvalidFormat { .. })
+    ));
 }

@@ -94,3 +94,10 @@ crates/linchpin-plugin-contract/ATTRIBUTION.md.
 `linchpin-chat` uses serde_json 1.0.157 and sha2 0.11.3 (MIT OR Apache-2.0)
 and optionally tokenizers 0.22.2 (Apache-2.0). See
 [chat attribution](crates/linchpin-chat/ATTRIBUTION.md) for sources.
+
+## Sealed record primitives
+
+`linchpin-sealed-store` was adapted from the public Linchpin Client repository
+under MIT OR Apache-2.0. Copyright (c) 2026 LawyerLabs Inc. and the Linchpin
+contributors. Its additional dependencies are listed in
+[`crates/doc-convert/ATTRIBUTION.md`](crates/doc-convert/ATTRIBUTION.md).
