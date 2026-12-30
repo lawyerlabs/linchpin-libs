@@ -20,7 +20,7 @@ pub fn read_capped(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>, StoreE
     }
     let mut buf = Zeroizing::new(Vec::with_capacity(len as usize));
     f.by_ref()
-        .take(max as u64 + 1)
+        .take((max as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(io)?;
     if buf.len() > max {
@@ -32,6 +32,9 @@ pub fn read_capped(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>, StoreE
 /// Removes files in `dir` whose name starts with `prefix`: leftovers of crashed writes.
 /// Call it only while holding the state-dir lock.
 pub fn remove_leftovers(dir: &Path, prefix: &str) -> Result<(), StoreError> {
+    if prefix.is_empty() || LOCK_FILE.starts_with(prefix) {
+        return Err(StoreError::InvalidId);
+    }
     for entry in std::fs::read_dir(dir).map_err(io)? {
         let entry = entry.map_err(io)?;
         if entry

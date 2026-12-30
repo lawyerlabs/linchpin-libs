@@ -139,6 +139,9 @@ fn write_replaces_and_read_is_capped() {
     assert_eq!(&**read_capped(&path, 4).unwrap(), b"four");
     assert_eq!(read_capped(&path, 3).unwrap_err(), StoreError::TooLarge);
     std::fs::write(dir.path().join(".tmp-crashed"), b"x").unwrap();
+    assert!(remove_leftovers(dir.path(), "").is_err());
+    assert!(remove_leftovers(dir.path(), "lo").is_err());
+    assert_eq!(&**read_capped(&path, usize::MAX).unwrap(), b"four");
     remove_leftovers(dir.path(), ".tmp-").unwrap();
     let names: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
