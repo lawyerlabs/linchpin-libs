@@ -19,12 +19,13 @@ pub const SIGNATURE_DOMAIN: &[u8] = b"linchpin-app-plugin-v1\0";
 
 /// The closed list of app plugins.
 ///
-/// The code of Finance is not in this repository. A firm downloads it separately, as a signed package.
+/// The code of Finance and Time is not in this repository. Firms download them as signed packages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppPlugin {
     Draft,
     Assistant,
     Finance,
+    Time,
 }
 
 /// Placement of a first-party app in the host.
@@ -35,7 +36,7 @@ pub enum AppPlacement {
 }
 
 impl AppPlugin {
-    pub const ALL: [Self; 3] = [Self::Draft, Self::Assistant, Self::Finance];
+    pub const ALL: [Self; 4] = [Self::Draft, Self::Assistant, Self::Finance, Self::Time];
 
     /// Name in the `app` field.
     pub fn name(self) -> &'static str {
@@ -43,6 +44,7 @@ impl AppPlugin {
             Self::Draft => "draft",
             Self::Assistant => "assistant",
             Self::Finance => "finance",
+            Self::Time => "time",
         }
     }
 
@@ -52,13 +54,14 @@ impl AppPlugin {
             Self::Draft => "linchpin.draft",
             Self::Assistant => "linchpin.assistant",
             Self::Finance => "linchpin.finance",
+            Self::Time => "linchpin.time",
         }
     }
 
     /// The fixed placement implied by the app identity.
     pub fn placement(self) -> AppPlacement {
         match self {
-            Self::Draft | Self::Finance => AppPlacement::Main,
+            Self::Draft | Self::Finance | Self::Time => AppPlacement::Main,
             Self::Assistant => AppPlacement::RightPanel,
         }
     }
