@@ -195,3 +195,35 @@ fn signed_assistant_identity_fixes_placement_and_requires_exact_approval() {
         Err(AppManifestError::InvalidFormat { .. })
     ));
 }
+
+/// The shared vectors have one valid app. This one signs its own manifest with a test key.
+#[test]
+fn finance_is_a_known_app_with_its_own_id() {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let key = Ed25519KeyPair::from_seed_unchecked(&[0x46; 32]).unwrap();
+    let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+    let verify = |id: &str, app: &str| {
+        let raw = json!({"schema": 2, "type": "app", "id": id, "version": "1.0.0", "label": "Finance", "app": app})
+            .to_string();
+        let signature = key.sign(&[SIGNATURE_DOMAIN, raw.as_bytes()].concat());
+        AppManifest::verify(
+            raw.as_bytes(),
+            &signature.as_ref().try_into().unwrap(),
+            &public,
+        )
+    };
+    let manifest = verify("linchpin.finance", "finance").unwrap();
+    assert_eq!(
+        (manifest.app(), manifest.id()),
+        (AppPlugin::Finance, "linchpin.finance")
+    );
+    assert_eq!(manifest.placement(), AppPlacement::Main);
+    assert_eq!(
+        verify("linchpin.draft", "finance").err(),
+        Some(AppManifestError::InvalidField("id"))
+    );
+    assert_eq!(
+        Manifest::parse(&external("linchpin.finance", "plugins")).err(),
+        Some(ManifestError::InvalidField("id"))
+    );
+}
