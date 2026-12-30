@@ -1,6 +1,7 @@
-//! App plugins: product modules that Linchpin makes, signs and ships in its own release.
+//! App plugins: product modules that Linchpin makes and signs.
 //!
-//! An app plugin turns on code that the signed release already holds. Its manifest therefore
+//! An app plugin turns on code that Linchpin already signed in another way: in its release, or in
+//! the separate package of the app. Its manifest therefore
 //! names an app and nothing else: it cannot declare actions, hosts, keys or a backend.
 //! The caller supplies the trusted key, and must still check approval, licence and staff access.
 
@@ -17,10 +18,13 @@ use crate::{
 pub const SIGNATURE_DOMAIN: &[u8] = b"linchpin-app-plugin-v1\0";
 
 /// The closed list of app plugins.
+///
+/// The code of Finance is not in this repository. A firm downloads it separately, as a signed package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppPlugin {
     Draft,
     Assistant,
+    Finance,
 }
 
 /// Placement of a first-party app in the host.
@@ -31,13 +35,14 @@ pub enum AppPlacement {
 }
 
 impl AppPlugin {
-    const ALL: [Self; 2] = [Self::Draft, Self::Assistant];
+    pub const ALL: [Self; 3] = [Self::Draft, Self::Assistant, Self::Finance];
 
     /// Name in the `app` field.
     pub fn name(self) -> &'static str {
         match self {
             Self::Draft => "draft",
             Self::Assistant => "assistant",
+            Self::Finance => "finance",
         }
     }
 
@@ -46,13 +51,14 @@ impl AppPlugin {
         match self {
             Self::Draft => "linchpin.draft",
             Self::Assistant => "linchpin.assistant",
+            Self::Finance => "linchpin.finance",
         }
     }
 
     /// The fixed placement implied by the app identity.
     pub fn placement(self) -> AppPlacement {
         match self {
-            Self::Draft => AppPlacement::Main,
+            Self::Draft | Self::Finance => AppPlacement::Main,
             Self::Assistant => AppPlacement::RightPanel,
         }
     }
