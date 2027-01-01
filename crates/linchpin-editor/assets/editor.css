@@ -1,0 +1,153 @@
+/* linchpin-editor. Colours come from the host tokens, with these fallbacks. */
+.lp-editor {
+  --lp-text: var(--text-normal, #1c2833);
+  --lp-quiet: var(--text-muted, #5d6673);
+  --lp-tray: var(--surface-canvas, #f4f6f8);
+  --lp-panel: var(--surface-panel, #ffffff);
+  --lp-line: var(--line-border, #dfe3ea);
+  --lp-focus: var(--line-focus, #0e5a96);
+  --lp-hover: var(--state-hover, #eaedf1);
+  --lp-on: var(--state-selected, #e8f0f7);
+  --lp-on-text: var(--text-on-selected, #1a3a5c);
+  --lp-bad: var(--status-bad-fg, #a43d35);
+  --lp-tool: 36px;
+  color: var(--lp-text);
+  background: var(--lp-tray);
+  border-radius: 8px;
+  padding: 4px;
+  font: 400 14px/20px var(--type-family, system-ui, sans-serif);
+}
+@media (prefers-color-scheme: dark) {
+  .lp-editor {
+    --lp-text: var(--text-normal, #d3dae4);
+    --lp-quiet: var(--text-muted, #a0abba);
+    --lp-tray: var(--surface-canvas, #14181d);
+    --lp-panel: var(--surface-panel, #1d2229);
+    --lp-line: var(--line-border, #343c47);
+    --lp-focus: var(--line-focus, #8dbfe8);
+    --lp-hover: var(--state-hover, #28303a);
+    --lp-on: var(--state-selected, #1f3a56);
+    --lp-on-text: var(--text-on-selected, #a9cdec);
+    --lp-bad: var(--status-bad-fg, #ffa198);
+  }
+}
+.lp-editor [hidden] { display: none; }
+.lp-editor button, .lp-editor input, .lp-editor textarea { font: inherit; color: inherit; }
+
+/* Toolbar: one row at every width. */
+.lp-editor-bar { container-type: inline-size; position: relative; }
+/* An open menu covers the page and a later editor. */
+.lp-editor-bar:has(.lp-editor-menu:not([hidden])) { z-index: 3; }
+.lp-editor-toolbar { display: flex; flex-wrap: nowrap; align-items: center; gap: 2px; padding-bottom: 4px; }
+.lp-editor-line { flex: none; width: 1px; height: 20px; margin: 0 3px; background: var(--lp-line); }
+.lp-editor button { border: 0; background: none; border-radius: 6px; cursor: pointer; }
+.lp-editor button:hover { background: var(--lp-hover); }
+.lp-editor button:focus-visible, .lp-editor input:focus-visible { outline: 3px solid var(--lp-focus); outline-offset: -3px; }
+.lp-editor button[aria-pressed="true"], .lp-editor button[aria-expanded="true"], .lp-editor button.is-on { background: var(--lp-on); color: var(--lp-on-text); }
+.lp-editor button[aria-disabled="true"] { opacity: .45; cursor: default; background: none; }
+.lp-editor-tool { position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center; width: var(--lp-tool); height: var(--lp-tool); padding: 0; }
+.lp-editor-icon { flex: none; }
+.lp-tool-font, .lp-tool-size { justify-content: space-between; width: auto; padding: 0 4px 0 8px; white-space: nowrap; }
+.lp-tool-font { flex: 0 1 112px; min-width: 0; }
+.lp-tool-font [data-value] { overflow: hidden; text-overflow: ellipsis; }
+.lp-tool-size { width: 52px; }
+.lp-tool-font .lp-editor-icon, .lp-tool-size .lp-editor-icon { width: 16px; height: 16px; }
+.lp-editor .lp-swatch { display: inline-block; flex: none; width: 18px; height: 18px; border-radius: 4px; background: currentColor; }
+.lp-editor-menu .lp-swatch { box-shadow: inset 0 0 0 1px rgba(128, 128, 128, .6); }
+.lp-editor-tool .lp-swatch { position: absolute; left: 25%; right: 25%; bottom: 4px; width: auto; height: 4px; border-radius: 1px; box-shadow: none; }
+.lp-editor-tool .lp-swatch.lp-color-black { background: var(--lp-text); }
+.lp-editor-tool [data-swatch="highlight"]:not([class*="lp-highlight"]) { background: var(--lp-line); }
+.lp-editor-menu .lp-swatch[class~="lp-swatch"]:not([class*="lp-color"]):not([class*="lp-highlight"]) { background: none; }
+.lp-editor .lp-highlight-yellow.lp-swatch { background: #ffe27a; }
+.lp-editor .lp-highlight-green.lp-swatch { background: #c8ebcf; }
+.lp-editor .lp-highlight-blue.lp-swatch { background: #cfe3f7; }
+
+/* Each tool is in the row from its width, and in More below that width. */
+.lp-tool-more { margin-left: auto; }
+.lp-from-phone, .lp-from-side, .lp-from-full { display: none; }
+@container (min-width: 300px) { .lp-from-phone { display: inline-flex; } .lp-editor .lp-until-phone { display: none; } }
+@container (min-width: 460px) { .lp-from-side { display: inline-flex; } .lp-editor .lp-until-side { display: none; } }
+@container (min-width: 780px) { .lp-from-full { display: inline-flex; } .lp-editor .lp-until-full, .lp-tool-more { display: none; } }
+@container (max-width: 779.98px) { .lp-editor-line { display: none; } .lp-tool-size + .lp-editor-line { display: block; } }
+@container (max-width: 459.98px) { .lp-tool-size + .lp-editor-line { display: none; } }
+
+/* Menus */
+.lp-editor-menu { position: absolute; top: 100%; left: 0; box-sizing: border-box; min-width: 160px; max-width: 100%; max-height: 60vh; overflow: auto; padding: 4px; background: var(--lp-panel); border: 1px solid var(--lp-line); border-radius: 8px; box-shadow: 0 3px 8px #10203024; }
+.lp-editor-item { display: flex; align-items: center; gap: 10px; width: 100%; min-height: var(--lp-tool); padding: 0 10px; text-align: left; white-space: nowrap; }
+.lp-editor-item[aria-checked="true"] { background: var(--lp-on); color: var(--lp-on-text); font-weight: 600; }
+.lp-editor-item[aria-checked="true"]::after { content: "✓"; margin-left: auto; }
+.lp-menu-color { width: 240px; }
+.lp-menu-color:not([hidden]) { display: grid; grid-template-columns: 1fr 1fr; }
+.lp-menu-table, .lp-menu-link { padding: 12px; }
+.lp-editor-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+.lp-editor-grid button { box-sizing: border-box; width: 24px; height: 24px; padding: 0; border-radius: 4px; background: var(--lp-tray); }
+.lp-editor-grid button.is-in { background: var(--lp-on); box-shadow: inset 0 0 0 1px var(--lp-focus); }
+.lp-editor-grid-size { margin: 10px 0 0; }
+.lp-editor-table-tools { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.lp-menu-link { width: 320px; }
+.lp-menu-link label { display: block; margin: 0 0 4px; font-weight: 600; }
+.lp-menu-link input { box-sizing: border-box; width: 100%; min-height: 36px; margin: 0 0 10px; padding: 0 12px; border: 0; border-radius: 8px; background: var(--lp-tray); }
+.lp-editor-error { margin: 0 0 10px; color: var(--lp-bad); }
+.lp-editor-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.lp-editor-actions button { min-height: 36px; padding: 0 12px; font-weight: 600; }
+.lp-editor .lp-editor-main { background: var(--lp-hover); }
+
+/* The page is white in both views, because the email is white. */
+.lp-editor-page { color-scheme: light; background: #ffffff; color: #1c2833; border-radius: 6px; }
+.lp-editor-page .tiptap { min-height: 160px; padding: 12px 18px; outline: none; border-radius: 6px; white-space: pre-wrap; overflow-wrap: break-word; font-variant-ligatures: none; }
+.lp-editor-page .tiptap:focus-visible { box-shadow: inset 0 0 0 2px var(--lp-focus); }
+.lp-editor-page .ProseMirror-separator { display: inline; }
+.lp-editor-page .ProseMirror-gapcursor { display: none; position: absolute; pointer-events: none; }
+.lp-editor-page .ProseMirror-gapcursor::after { content: ""; display: block; position: absolute; top: -2px; width: 20px; border-top: 1px solid #1c2833; }
+.lp-editor-page .ProseMirror-focused .ProseMirror-gapcursor { display: block; }
+.lp-editor-page .selectedCell { box-shadow: inset 0 0 0 2px #0e5a96; }
+.lp-editor-plain { display: block; box-sizing: border-box; width: 100%; padding: 12px; border: 0; border-radius: 6px; background: var(--lp-panel); resize: vertical; }
+.lp-editor-plain:focus-visible { outline: 3px solid var(--lp-focus); outline-offset: -3px; }
+
+/* Saved HTML. Put it in an element with the class lp-content. */
+.lp-content { font-family: Arial, sans-serif; font-size: 14px; line-height: 1.45; }
+.lp-content p { margin: 0 0 8px; }
+.lp-content ul, .lp-content ol { margin: 0 0 8px; padding-left: 24px; }
+.lp-content blockquote { margin: 0 0 8px; padding-left: 12px; border-left: 3px solid #c5ccd6; }
+.lp-content a { color: #0e5a96; text-decoration: underline; }
+.lp-content .lp-table { border-collapse: collapse; margin: 0 0 8px; }
+.lp-content .lp-th, .lp-content .lp-td { min-width: 40px; border: 1px solid #c5ccd6; padding: 6px 8px; text-align: left; vertical-align: top; }
+.lp-content .lp-th { background: #eef2f6; color: #1c2833; font-weight: 600; }
+.lp-content .lp-th p, .lp-content .lp-td p { margin: 0; }
+.lp-font-arial { font-family: Arial, sans-serif; }
+.lp-font-georgia { font-family: Georgia, serif; }
+.lp-font-verdana { font-family: Verdana, sans-serif; }
+.lp-font-courier { font-family: 'Courier New', monospace; }
+.lp-size-12 { font-size: 12px; }
+.lp-size-14 { font-size: 14px; }
+.lp-size-16 { font-size: 16px; }
+.lp-size-18 { font-size: 18px; }
+.lp-size-24 { font-size: 24px; line-height: 1.3; }
+.lp-color-black { color: #1c2833; }
+.lp-color-grey { color: #5d6673; }
+.lp-color-navy { color: #1a3a5c; }
+.lp-color-blue { color: #0e5a96; }
+.lp-color-green { color: #14532d; }
+.lp-color-brown { color: #7a4900; }
+.lp-color-red { color: #b3261e; }
+.lp-color-purple { color: #5b3a8e; }
+.lp-content .lp-highlight-yellow { background: #ffe27a; }
+.lp-content .lp-highlight-green { background: #c8ebcf; }
+.lp-content .lp-highlight-blue { background: #cfe3f7; }
+.lp-content .lp-align-left { text-align: left; }
+.lp-content .lp-align-center { text-align: center; }
+.lp-content .lp-align-right { text-align: right; }
+.lp-content .lp-align-justify { text-align: justify; }
+.lp-mark { background: #fdf0c4; color: inherit; border-bottom: 2px solid #b27a00; }
+
+/* A finger needs a 44 px target. */
+@media (pointer: coarse) {
+  .lp-editor { --lp-tool: 44px; }
+  .lp-menu-link input, .lp-editor-actions button { min-height: 44px; }
+  .lp-editor-grid button { width: 34px; height: 34px; }
+  @container (max-width: 559.98px) { .lp-from-side, .lp-tool-size + .lp-editor-line { display: none; } .lp-editor .lp-until-side { display: flex; } }
+  @container (max-width: 879.98px) { .lp-from-full { display: none; } .lp-editor .lp-until-full { display: flex; } .lp-tool-more { display: inline-flex; } }
+}
+@media (forced-colors: active) {
+  .lp-editor button[aria-pressed="true"], .lp-editor-item[aria-checked="true"] { outline: 2px solid Highlight; outline-offset: -2px; }
+}

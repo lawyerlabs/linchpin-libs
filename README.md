@@ -14,6 +14,7 @@ Shared Rust crates for Linchpin apps (`lawyerlabs/linchpin-client`).
 | [`doc-convert`](crates/doc-convert) | Offline PDF and DOCX to Markdown conversion, with layout regions. OCR is an optional feature. |
 | [`linchpin-content-line`](crates/linchpin-content-line) | Syntax parser for iCalendar and vCard content lines. |
 | [`linchpin-html`](crates/linchpin-html) | Unstyled chat controls, messages, citations and artifacts. Hosts supply CSS and actions. |
+| [`linchpin-editor`](crates/linchpin-editor) | Rich-text editor: toolbar, self-hosted browser script, HTML cleaning, email HTML and plain text. |
 | [`linchpin-chat`](crates/linchpin-chat) | Scoped retries, guarded evidence, cancellation and model input budgets. |
 | [`linchpin-guard`](crates/linchpin-guard) | Fail-closed pipeline that passes, rewrites or refuses AI requests before a model call. |
 | [`linchpin-llm`](crates/linchpin-llm) | Shared request, response and error types for LLM providers. |

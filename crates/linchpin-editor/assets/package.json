@@ -1,0 +1,24 @@
+{
+  "name": "linchpin-editor-bundle",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build": "esbuild editor-src/main.js --bundle --format=iife --minify --metafile=build/meta.json --outfile=editor.js && node notices.mjs",
+    "test": "esbuild editor-src/sanitize.js --bundle --format=esm --platform=node --outfile=build/sanitize.mjs && node --test sanitize.test.mjs",
+    "test:browser": "node browser.test.mjs"
+  },
+  "dependencies": {
+    "@tiptap/core": "3.35.4",
+    "@tiptap/extension-table": "3.35.4",
+    "@tiptap/extension-table-cell": "3.35.4",
+    "@tiptap/extension-table-header": "3.35.4",
+    "@tiptap/extension-table-row": "3.35.4",
+    "@tiptap/pm": "3.35.4",
+    "@tiptap/starter-kit": "3.35.4",
+    "parse5": "8.0.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "puppeteer-core": "26.3.0"
+  }
+}

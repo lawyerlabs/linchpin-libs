@@ -1,0 +1,15 @@
+[package]
+name = "linchpin-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Rich-text editor for server-rendered pages: toolbar, sanitized class-only HTML, email HTML and plain text."
+
+[dependencies]
+html5ever = { workspace = true }
+linchpin-html = { path = "../linchpin-html" }
+
+[dev-dependencies]
+serde_json = { workspace = true }
