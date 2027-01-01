@@ -1,8 +1,21 @@
 //! A saved document. It is cleaned once, when it is made.
 
 use crate::plain::to_plain_text;
-use crate::sanitize::{sanitize_html, to_email_html};
+use crate::sanitize::{sanitize_html, spaced_text, to_email_html};
 use linchpin_html::html_escape;
+
+/// The HTML is nested more than about 200 levels, or makes more than 200,000
+/// elements. Cleaning it could take too much time and memory. No part of it
+/// is kept, because a guess at its text could show hidden content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooComplex;
+
+impl std::fmt::Display for TooComplex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the HTML is too complex")
+    }
+}
+impl std::error::Error for TooComplex {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EditorDocument {
@@ -11,10 +24,9 @@ pub struct EditorDocument {
 
 impl EditorDocument {
     /// Clean untrusted HTML.
-    pub fn new(untrusted_html: &str) -> Self {
-        Self {
-            saved_html: sanitize_html(untrusted_html),
-        }
+    pub fn new(untrusted_html: &str) -> Result<Self, TooComplex> {
+        let saved_html = sanitize_html(untrusted_html).ok_or(TooComplex)?;
+        Ok(Self { saved_html })
     }
 
     /// One paragraph for each line. `plain_text` gives the same lines back.
@@ -22,32 +34,35 @@ impl EditorDocument {
         if text.is_empty() {
             return Self::default();
         }
-        Self::new(
-            &text
-                .split('\n')
-                .map(|line| line.trim_end_matches('\r'))
-                // A no-break space keeps repeated and leading spaces.
-                .map(|line| line.replace("  ", "\u{a0}\u{a0}"))
-                .map(|line| format!("<p>{}</p>", html_escape(&line)))
-                .collect::<String>(),
-        )
+        let saved_html = text
+            .split('\n')
+            .map(|line| line.trim_end_matches('\r').replace(['\r', '\0'], " "))
+            .map(|line| format!("<p>{}</p>", spaced_text(&html_escape(&line), true)))
+            .collect();
+        Self { saved_html }
     }
 
     /// Read a submitted form. The browser sends the rich field when the
     /// script runs and the plain field when it does not, never both.
-    pub fn from_form(rich_html: Option<&str>, plain_text: Option<&str>) -> Self {
+    pub fn from_form(
+        rich_html: Option<&str>,
+        plain_text: Option<&str>,
+    ) -> Result<Self, TooComplex> {
         match rich_html {
             Some(html) => Self::new(html),
-            None => Self::from_plain_text(plain_text.unwrap_or_default()),
+            None => Ok(Self::from_plain_text(plain_text.unwrap_or_default())),
         }
     }
 
+    /// Safe to save, and to show in an element with the class `lp-content`.
     pub fn saved_html(&self) -> &str {
         &self.saved_html
     }
+    /// Inline styles and no classes.
     pub fn email_html(&self) -> String {
         to_email_html(&self.saved_html)
     }
+    /// One line for each block, and a tab between table cells.
     pub fn plain_text(&self) -> String {
         to_plain_text(&self.saved_html)
     }

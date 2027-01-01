@@ -11,7 +11,12 @@ for (const [name, input, expected] of cases) {
     assert.equal(sanitizeHtml(expected), expected)
   })
 }
-test('deep nesting keeps the text', () => assert.ok(sanitizeHtml('<div>'.repeat(5000) + 'deep').includes('deep')))
+for (const [open, count, end, accepted] of JSON.parse(readFileSync(new URL('../tests/limit-cases.json', import.meta.url)))) {
+  test(`${open} ${count} times`, () => {
+    const clean = () => sanitizeHtml(open.repeat(count) + end)
+    if (accepted) clean(); else assert.throws(clean, /too complex/)
+  })
+}
 test('empty elements have no text', () => {
   assert.equal(hasText('<p></p><table><tbody></tbody></table>'), false)
   assert.equal(hasText('<p>a</p>'), true)

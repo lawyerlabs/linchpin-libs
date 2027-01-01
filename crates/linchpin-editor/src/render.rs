@@ -285,6 +285,7 @@ pub fn editor_html(editor: &Editor<'_>) -> String {
         "<div class=\"lp-editor\" data-lp-editor id=\"{id}\">\
          <div class=\"lp-editor-bar\" hidden>\
          <div class=\"lp-editor-toolbar\" role=\"toolbar\" aria-label=\"Formatting\">{row}{more}</div>{menus}</div>\
+         <p class=\"lp-editor-note\" role=\"status\"></p>\
          <div class=\"lp-editor-page lp-content\" hidden></div>\
          <textarea class=\"lp-editor-plain\" name=\"{plain}\" rows=\"8\" aria-label=\"{label}\" autocomplete=\"off\">\n{text}</textarea>\
          <input type=\"hidden\" class=\"lp-editor-rich\" name=\"{rich}\" value=\"{html}\" autocomplete=\"off\" disabled></div>",

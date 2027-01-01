@@ -1,9 +1,15 @@
 use linchpin_editor::allowlist::{ALIGNMENTS, COLORS, Choice, FONTS, HIGHLIGHTS, SIZES};
 use linchpin_editor::{
-    EDITOR_CSS, EDITOR_JS, Editor, EditorDocument, Tools, editor_html, sanitize_html,
-    to_email_html, to_plain_text,
+    EDITOR_CSS, EDITOR_JS, Editor, EditorDocument, TooComplex, Tools, editor_html,
 };
 use serde_json::Value;
+
+fn document(html: &str) -> EditorDocument {
+    EditorDocument::new(html).unwrap()
+}
+fn sanitize_html(html: &str) -> String {
+    document(html).saved_html().to_string()
+}
 
 fn page(document: &EditorDocument, tools: Tools) -> String {
     editor_html(&Editor {
@@ -50,42 +56,36 @@ fn the_browser_uses_the_same_allowlist() {
     }
 }
 
+/// The browser cleaner has the same limits.
 #[test]
-fn deep_nesting_keeps_the_text_and_does_not_overflow() {
-    for (tag, depth) in [
-        ("b", 150),
-        ("b", 20_000),
-        ("span", 20_000),
-        ("div", 50_000),
-        ("table><tr><td", 20_000),
-        ("ul><li", 20_000),
-        ("blockquote", 20_000),
-    ] {
-        let input = format!("{}deep", format!("<{tag}>").repeat(depth));
-        let document = EditorDocument::new(&input);
-        assert!(document.plain_text().contains("deep"), "{tag}");
-        assert!(document.email_html().contains("deep"), "{tag}");
-        assert_eq!(sanitize_html(document.saved_html()), document.saved_html());
-    }
-}
-
-#[test]
-fn reopened_formatting_cannot_multiply_the_nodes() {
+fn too_complex_input_is_refused() {
+    let cases: Value = serde_json::from_str(include_str!("../limit-cases.json")).unwrap();
+    std::thread::scope(|threads| {
+        for case in cases.as_array().unwrap() {
+            threads.spawn(move || {
+                let count = case[1].as_u64().unwrap() as usize;
+                let html = case[0].as_str().unwrap().repeat(count) + case[2].as_str().unwrap();
+                let accepted = EditorDocument::new(&html);
+                assert_eq!(accepted.is_ok(), case[3].as_bool().unwrap(), "{case}");
+                if let Some(document) = accepted.ok().filter(|_| count < 1_000) {
+                    assert!(document.email_html().contains('x'));
+                    assert!(document.plain_text().contains('x'));
+                }
+            });
+        }
+    });
     // Each paragraph opens all the unclosed tags again.
     let open: String = (0..150).map(|n| format!("<b id={n}>")).collect();
-    let html = sanitize_html(&format!("<p>{open}{}", "<p>x".repeat(50_000)));
-    assert!(
-        html.contains('x') && html.len() < 1_000_000,
-        "{}",
-        html.len()
-    );
+    let html = format!("<p>{open}{}", "<p>x".repeat(50_000));
+    assert_eq!(EditorDocument::new(&html), Err(TooComplex));
 }
 
 #[test]
 fn email_has_inline_styles_and_no_classes() {
-    let html = to_email_html(
+    let html = document(
         "<p class=lp-align-right><span class='lp-font-courier lp-color-red'>Hi</span></p><p></p><table><tr><th>A</th><td>B</td></tr></table>",
-    );
+    )
+    .email_html();
     assert!(!html.contains("class="), "{html}");
     assert!(html.contains("text-align:right"), "{html}");
     assert!(
@@ -123,32 +123,38 @@ fn plain_text_keeps_the_structure() {
         ),
         ("<div>\n  <p>A\n  b</p>\n  <p>C</p>\n</div>", "A b\nC"),
         ("<p>First<br><br></p><p>Next</p>", "First\n\nNext"),
+        ("<p>A<br></p><p>B</p>", "A\nB"),
         ("<pre>a  b\n  c\n</pre><p>d</p>", "a  b\n  c\nd"),
         ("<p>a  b&nbsp;c &lt;d&gt;</p>", "a  b c <d>"),
     ] {
-        assert_eq!(to_plain_text(html), expected, "{html}");
+        assert_eq!(document(html).plain_text(), expected, "{html}");
     }
 }
 
 #[test]
 fn a_form_gives_one_document() {
-    let rich = EditorDocument::from_form(Some("<p><b>A</b></p>"), None);
+    let rich = EditorDocument::from_form(Some("<p><b>A</b></p>"), None).unwrap();
     assert_eq!(rich.saved_html(), "<p><strong>A</strong></p>");
-    let plain = EditorDocument::from_form(None, Some("1 < 2 & <b>\r\n\r\nend"));
+    let plain = EditorDocument::from_form(None, Some("1 < 2 & <b>\r\n\r\nend")).unwrap();
     assert_eq!(
         plain.saved_html(),
         "<p>1 &lt; 2 &amp; &lt;b&gt;</p><p></p><p>end</p>"
     );
     assert_eq!(plain.plain_text(), "1 < 2 & <b>\n\nend");
-    for text in ["A\n", "A\n\n", "\n\nA", "a   b\n  c", "\n"] {
-        assert_eq!(EditorDocument::from_plain_text(text).plain_text(), text);
+    for text in ["A\n", "A\n\n", "\n\nA", "a   b\n  c", " a\n b", "\n"] {
+        let saved = EditorDocument::from_plain_text(text);
+        assert_eq!(saved.plain_text(), text);
+        assert_eq!(document(saved.saved_html()), saved);
     }
-    assert_eq!(EditorDocument::from_form(None, None).saved_html(), "");
+    assert_eq!(
+        EditorDocument::from_form(None, None).unwrap().saved_html(),
+        ""
+    );
 }
 
 #[test]
 fn marks_are_for_display_only() {
-    let document = EditorDocument::new(
+    let document = document(
         "<p>A &amp; B's <a href='https://example.test/?a&amp;b'>alpha</a> Alpha &amp;lt;</p>",
     );
     let marked = document.marked_html("a & b's");
@@ -170,7 +176,7 @@ fn marks_are_for_display_only() {
 
 #[test]
 fn without_the_script_it_is_a_plain_text_box() {
-    let document = EditorDocument::new("<p>Hello &lt;world&gt;</p>");
+    let document = document("<p>Hello &lt;world&gt;</p>");
     let html = page(&document, Tools::All);
     assert!(html.contains("class=\"lp-editor-bar\" hidden"), "{html}");
     assert!(html.contains("name=\"body\""), "{html}");

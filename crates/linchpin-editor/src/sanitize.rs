@@ -17,6 +17,9 @@ const DROPPED: &[&str] = &[
     "xmp", "noembed", "noframes", "noscript",
 ];
 
+/// Output tags that do not start a new line.
+const INLINE: &[&str] = &["span", "strong", "em", "u", "s", "a"];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Output {
     /// Classes from the allowlist, no `style`.
@@ -27,39 +30,19 @@ enum Output {
 
 /// Class-only HTML that is safe to save and to show under
 /// `style-src 'self'`. Cleaning the result again does not change it.
-///
-/// Input that is nested more than 200 levels, or makes more than 200,000
-/// nodes, keeps only its text. This limits the time and memory.
-pub fn sanitize_html(input: &str) -> String {
+/// `None` means that the input is too complex.
+pub(crate) fn sanitize_html(input: &str) -> Option<String> {
     // Removing a tag can change how the rest nests. The second pass writes
     // the form that a browser would read back.
-    let first = Dom::parse_untrusted(input).unwrap_or_else(|| Dom::parse(&without_tags(input)));
-    serialize(
-        &Dom::parse(&serialize(&first, Output::Saved)),
-        Output::Saved,
-    )
+    let first = serialize(&Dom::parse_untrusted(input)?, Output::Saved);
+    Some(serialize(&Dom::parse(&first), Output::Saved))
 }
 
-/// Every `<...>` becomes a space.
-fn without_tags(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some((text, tag)) = rest.split_once('<') {
-        let Some((_, after)) = tag.split_once('>') else {
-            break;
-        };
-        out.push_str(text);
-        out.push(' ');
-        rest = after;
-    }
-    out + rest
-}
-
-/// Email HTML with inline styles and no classes. The input is cleaned first.
-pub fn to_email_html(input: &str) -> String {
+/// Email HTML with inline styles and no classes, from saved HTML.
+pub(crate) fn to_email_html(saved: &str) -> String {
     format!(
         "<div style=\"font-family:Arial, sans-serif;font-size:14px;color:#1c2833\">{}</div>",
-        serialize(&Dom::parse(&sanitize_html(input)), Output::Email)
+        serialize(&Dom::parse(saved), Output::Email)
     )
 }
 
@@ -71,6 +54,9 @@ fn serialize(dom: &Dom, output: Output) -> String {
     }
     let mut out = String::new();
     let mut depth = 0;
+    // A single space here would disappear: at the start of a line, or after
+    // another space.
+    let mut space_is_lost = true;
     let mut steps: Vec<Step> = dom
         .top()
         .iter()
@@ -83,6 +69,7 @@ fn serialize(dom: &Dom, output: Output) -> String {
             Step::Close(tag) => {
                 depth -= 1;
                 out.push_str(&format!("</{tag}>"));
+                space_is_lost |= !INLINE.contains(&tag);
                 continue;
             }
         };
@@ -90,7 +77,15 @@ fn serialize(dom: &Dom, output: Output) -> String {
         let attrs = match &node.data {
             Data::Text(text) => {
                 let text = html_escape(text);
-                out.push_str(&if spaced { spaced_text(&text) } else { text });
+                let text = if spaced {
+                    spaced_text(&text, space_is_lost)
+                } else {
+                    text
+                };
+                if !text.is_empty() {
+                    space_is_lost = text.ends_with(' ') || text.ends_with("<br>");
+                }
+                out.push_str(&text);
                 continue;
             }
             Data::Element { attrs, .. } => attrs,
@@ -101,6 +96,7 @@ fn serialize(dom: &Dom, output: Output) -> String {
         };
         if source == "br" {
             out.push_str("<br>");
+            space_is_lost = true;
             continue;
         }
         if depth < MAX_DEPTH {
@@ -108,6 +104,7 @@ fn serialize(dom: &Dom, output: Output) -> String {
                 out.push_str(&open_tag(tag, source, attrs, output));
                 steps.push(Step::Close(tag));
                 depth += 1;
+                space_is_lost |= !INLINE.contains(&tag);
             }
             // An empty paragraph has no height in email clients.
             if output == Output::Email && source == "p" && node.children.is_empty() {
@@ -126,14 +123,14 @@ fn serialize(dom: &Dom, output: Output) -> String {
 
 /// Line breaks become `<br>` and repeated spaces become no-break spaces, so
 /// that preformatted text keeps its rows and columns in a paragraph.
-fn spaced_text(escaped: &str) -> String {
+pub(crate) fn spaced_text(escaped: &str, space_is_lost: bool) -> String {
     escaped
         .replace('\t', "    ")
         .split('\n')
         .enumerate()
         .map(|(row, line)| {
             let mut line = line.replace("  ", "\u{a0}\u{a0}");
-            if row > 0 && line.starts_with(' ') {
+            if (row > 0 || space_is_lost) && line.starts_with(' ') {
                 line.replace_range(..1, "\u{a0}");
             }
             line

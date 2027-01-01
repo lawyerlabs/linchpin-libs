@@ -4,9 +4,9 @@ import { defaultTreeAdapter, parseFragment } from 'parse5'
 import allowlist from './allowlist.json'
 
 const MAX_DEPTH = 48
-// The same limits as src/dom.rs.
+// The same limits as src/dom.rs, on elements and not on text.
 const MAX_PARSE_DEPTH = 200
-const MAX_NODES = 200000
+const MAX_ELEMENTS = 200000
 const HTML = 'http://www.w3.org/1999/xhtml'
 const DROPPED = new Set(['script', 'style', 'iframe', 'object', 'embed', 'template', 'textarea', 'select', 'title', 'xmp', 'noembed', 'noframes', 'noscript'])
 const SAME = new Set(['a', 'p', 'h1', 'h2', 'h3', 'ul', 'ol', 'li', 'blockquote', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td'])
@@ -85,36 +85,54 @@ function openTag(tag, attrs, styles) {
   return out + (all.length ? ` class="${all.join(' ')}"` : '') + '>'
 }
 
-/** Parses, and throws when the input is too deep or has too many nodes. */
-function parse(html) {
-  let nodes = 0
+const body = defaultTreeAdapter.createElement('body', HTML, [])
+
+/** Parses, and throws when the input is too deep or has too many elements. */
+function parseUntrusted(html) {
+  let elements = 0 // parse5 makes one more element, in place of the body.
   const depths = new WeakMap()
+  const templates = new WeakMap()
   const place = (parent, node) => {
-    const depth = (depths.get(parent) ?? 0) + 1
+    const depth = (depths.get(templates.get(parent) ?? parent) ?? 0) + 1
     depths.set(node, depth)
-    if (depth > MAX_PARSE_DEPTH || ++nodes > MAX_NODES) throw new RangeError('The HTML is too complex')
+    if (depth > MAX_PARSE_DEPTH && node.tagName) throw new RangeError('The HTML is too complex')
   }
-  return parseFragment(html, { treeAdapter: {
+  return parseFragment(body, html, { treeAdapter: {
     ...defaultTreeAdapter,
+    createElement(...args) {
+      if (++elements > MAX_ELEMENTS) throw new RangeError('The HTML is too complex')
+      return defaultTreeAdapter.createElement(...args)
+    },
+    setTemplateContent(template, content) { templates.set(content, template); defaultTreeAdapter.setTemplateContent(template, content) },
     appendChild(parent, node) { place(parent, node); defaultTreeAdapter.appendChild(parent, node) },
     insertBefore(parent, node, next) { place(parent, node); defaultTreeAdapter.insertBefore(parent, node, next) },
   } })
 }
 
 // Preformatted text keeps its rows and columns in a paragraph.
-const spacedText = escaped => escaped.replace(/\t/g, '    ').replace(/ {2}/g, '\u00a0\u00a0').replace(/\n /g, '\n\u00a0').replace(/\n/g, '<br>')
+const INLINE = new Set(['span', 'strong', 'em', 'u', 's', 'a'])
+const spacedText = (escaped, spaceIsLost) => escaped.replace(/\t/g, '    ').replace(/ {2}/g, '\u00a0\u00a0')
+  .replace(/\n /g, '\n\u00a0').replace(spaceIsLost ? /^ / : /$^/, '\u00a0').replace(/\n/g, '<br>')
 
 function serialize(root) {
   let out = ''
   const steps = root.childNodes.map(node => [node, false]).reverse()
   let depth = 0
+  // A single space is lost at the start of a line, or after another space.
+  let spaceIsLost = true
   while (steps.length) {
     const [node, outer] = steps.pop()
-    if (typeof node === 'string') { out += `</${node}>`; depth--; continue }
-    if (node.nodeName === '#text') { const text = escapeHtml(node.value); out += outer ? spacedText(text) : text; continue }
+    if (typeof node === 'string') { out += `</${node}>`; depth--; spaceIsLost ||= !INLINE.has(node); continue }
+    if (node.nodeName === '#text') {
+      const escaped = escapeHtml(node.value)
+      const text = outer ? spacedText(escaped, spaceIsLost) : escaped
+      if (text) spaceIsLost = text.endsWith(' ') || text.endsWith('<br>')
+      out += text
+      continue
+    }
     const tag = node.tagName
     if (!tag || node.namespaceURI !== HTML || DROPPED.has(tag)) continue
-    if (tag === 'br') { out += '<br>'; continue }
+    if (tag === 'br') { out += '<br>'; spaceIsLost = true; continue }
     const attrs = new Map(node.attrs.map(a => [a.name, a.value]))
     const styles = (attrs.get('style') ?? '').split(';').filter(d => d.includes(':'))
       .map(d => [d.slice(0, d.indexOf(':')), d.slice(d.indexOf(':') + 1)].map(s => s.trim().toLowerCase()))
@@ -123,6 +141,7 @@ function serialize(root) {
         out += tag === 'span' && name !== 'span' ? `<${name}>` : openTag(name, attrs, styles)
         steps.push([name, false])
         depth++
+        spaceIsLost ||= !INLINE.has(name)
       }
     }
     const space = styles.findLast(([key]) => key === 'white-space')?.[1]
@@ -132,13 +151,13 @@ function serialize(root) {
   return out
 }
 
-/** Cleans HTML. Throws when it is too complex. */
-export const cleanHtml = html => serialize(parseFragment(serialize(parse(html))))
+const again = html => serialize(parseFragment(body, html))
 
-/** Cleans HTML. Too complex input keeps only its text. */
-export function sanitizeHtml(html) {
-  try { return cleanHtml(html) } catch { return cleanHtml(html.replace(/<[^>]*>/g, ' ')) }
-}
+/** Cleans HTML. Throws when it is too complex. */
+export const sanitizeHtml = html => again(serialize(parseUntrusted(html)))
+
+/** Cleans HTML that the server already cleaned. */
+export const sanitizeSaved = html => again(html)
 
 /** True when cleaned HTML shows something, and not only empty elements. */
 export const hasText = clean => clean.replace(/<[^>]*>/g, '').trim() !== ''

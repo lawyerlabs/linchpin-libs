@@ -12,21 +12,24 @@ send or save action.
 ```rust
 use linchpin_editor::{Editor, EditorDocument, Tools, editor_html};
 
-let document = EditorDocument::new("<p>Hello</p>");
-let html = editor_html(&Editor {
-    id: "message",
-    label: "Message",
-    plain_field: "message_plain",
-    rich_field: "message_html",
-    document: &document,
-    tools: Tools::All,
-});
-assert!(html.contains("message_html"));
+fn main() -> Result<(), linchpin_editor::TooComplex> {
+    let document = EditorDocument::new("<p>Hello</p>")?;
+    let html = editor_html(&Editor {
+        id: "message",
+        label: "Message",
+        plain_field: "message_plain",
+        rich_field: "message_html",
+        document: &document,
+        tools: Tools::All,
+    });
+    assert!(html.contains("message_html"));
 
-// After the form post:
-let saved = EditorDocument::from_form(Some("<p><b>Hello</b></p>"), None);
-assert_eq!(saved.saved_html(), "<p><strong>Hello</strong></p>");
-assert_eq!(saved.plain_text(), "Hello");
+    // After the form post:
+    let saved = EditorDocument::from_form(Some("<p><b>Hello</b></p>"), None)?;
+    assert_eq!(saved.saved_html(), "<p><strong>Hello</strong></p>");
+    assert_eq!(saved.plain_text(), "Hello");
+    Ok(())
+}
 ```
 
 Put `editor_html` in a form. Serve `EDITOR_JS`, `EDITOR_CSS` and
@@ -34,7 +37,9 @@ Put `editor_html` in a form. Serve `EDITOR_JS`, `EDITOR_CSS` and
 `defer`. `examples/host.rs` prints a full page.
 
 - Limit the request size in the host, as for any form. HTML that is nested more
-  than 200 levels, or makes more than 200,000 nodes, keeps only its text.
+  than about 200 levels, or makes more than 200,000 elements, gives the error
+  `TooComplex`. Show the person a message and keep their text in the form. The
+  editor uses the plain copy for such a paste, or shows a message.
 - The browser sends one field: the rich field when the script runs, and the
   plain field when it does not. `EditorDocument::from_form` reads both. A save
   without the script replaces the formatted text with plain text.

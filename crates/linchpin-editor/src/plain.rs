@@ -1,13 +1,13 @@
 //! The plain text copy of a document.
 
 use crate::dom::{Data, Dom};
-use crate::sanitize::sanitize_html;
 
 /// One line for each block, `- ` or `1. ` for list items, and a tab between
 /// table cells. A link keeps its address in brackets when the text does not
-/// show it. The input is cleaned first, which also limits the depth.
-pub fn to_plain_text(input: &str) -> String {
-    let dom = Dom::parse(&sanitize_html(input));
+/// show it. As in a browser or an email, a `<br>` at the very end of a block
+/// does not show an extra line. Saved HTML has a limited depth.
+pub(crate) fn to_plain_text(saved: &str) -> String {
+    let dom = Dom::parse(saved);
     let mut out = String::new();
     write(&dom, dom.top(), &mut out);
     without_last_break(&out).to_string()

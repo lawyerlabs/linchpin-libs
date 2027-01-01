@@ -207,18 +207,23 @@ describe('editor', { concurrency: 4 }, () => {
     assert.match(await html(), /WRAPPER &lt;b&gt;.*second.*BARE/)
   }))
 
-  test('paste uses the plain copy when the HTML is too complex', () => open('', async ({ html, paste }) => {
+  test('paste uses the plain copy when the HTML is too complex', () => open('', async ({ page, html, paste }) => {
     await paste('<div>'.repeat(20000) + 'rich', 'plain copy')
     assert.match(await html(), /^<p>plain copy<\/p>$/)
+    const note = () => page.$eval('#message .lp-editor-note', e => e.textContent)
+    assert.equal(await note(), '')
+    await paste('<div>'.repeat(20000) + '<style>HIDDEN</style>rich')
+    assert.match(await html(), /^<p>plain copy<\/p>$/)
+    assert.match(await note(), /too complex/)
   }))
 
   test('spaces and rows stay after save and reopen', () => open('', async ({ page, html, paste }) => {
-    await paste('<pre>Account  Debit\nTrust     100</pre>', 'x')
+    await paste('<pre> Account  Debit\nTrust     100</pre>', 'x')
     await page.$eval(SEEN, e => e.editor.view.focus())
     await page.keyboard.type('   end')
     const spaces = value => value.replaceAll('&nbsp;', '\u00a0')
     const first = spaces(await html())
-    assert.match(first.replaceAll('\u00a0', ' '), /Account {2}Debit<br>Trust {5}100 {3}end/)
+    assert.match(first.replaceAll('\u00a0', ' '), /<p> Account {2}Debit<br>Trust {5}100 {3}end/)
     assert.equal(/name="message_html" value="([^"]*)"/.exec(host(first).toString())[1].replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&quot;', '"'), first)
     await open(first, async again => assert.equal(spaces(await again.html()), first))
   }))
@@ -251,6 +256,13 @@ describe('editor', { concurrency: 4 }, () => {
       }
       await page.keyboard.press('Escape')
     }
+    // A short, narrow view: the menu scrolls inside the room that is left.
+    await page.setViewport({ width: 272, height: 260, hasTouch: true, isMobile: true })
+    await page.$eval('form', e => { e.style.marginTop = '110px' })
+    await tool('more')
+    await page.click('#message-more [data-menu="table"]')
+    const small = await page.$eval('#message-table', e => { const r = e.getBoundingClientRect(); return [r.top, innerHeight - r.bottom, e.clientWidth - e.scrollWidth, r.height - 44] })
+    assert.ok(small.every(n => n >= 0), `${small}`)
   }, { width: 390, touch: true }))
 
   test('the focus goes to More when a tool leaves the row', () => open('<p>x</p>', async ({ page, select }) => {

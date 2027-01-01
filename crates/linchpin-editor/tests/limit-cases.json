@@ -1,0 +1,11 @@
+[
+  ["<div>", 199, "x", true],
+  ["<div>", 200, "x", false],
+  ["<table><tr><td>", 49, "x", true],
+  ["<table><tr><td>", 50, "x", false],
+  ["<i>x</i>", 199998, "", true],
+  ["<i>x</i>", 199999, "", false],
+  ["<template><div></template>", 99999, "", true],
+  ["<template><div></template>", 100000, "", false],
+  ["<b>", 20000, "x", false]
+]

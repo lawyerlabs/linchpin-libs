@@ -10,9 +10,10 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-/// The browser cleaner has the same limits.
+/// Limits on elements, not on text. The browser cleaner has the same limits,
+/// and `tests/limit-cases.json` checks both.
 const MAX_DEPTH: usize = 200;
-const MAX_NODES: usize = 200_000;
+const MAX_ELEMENTS: usize = 200_000;
 /// The limits are checked after each part of this many bytes.
 const CHUNK: usize = 1024;
 
@@ -46,7 +47,7 @@ pub(crate) struct Dom {
 
 impl Dom {
     /// Parse as the content of `<body>`. `None` means that the input is
-    /// nested too deeply or makes too many nodes. The HTML parsing rules can
+    /// nested too deeply or makes too many elements. The HTML parsing rules can
     /// take quadratic time and memory for such input.
     pub fn parse_untrusted(html: &str) -> Option<Self> {
         let too_complex = Rc::new(Cell::new(false));
@@ -72,6 +73,7 @@ impl Dom {
     fn parser(too_complex: Rc<Cell<bool>>) -> Parser<Sink> {
         let sink = Sink {
             nodes: RefCell::new(vec![Node::new(Data::Other)]),
+            elements: Cell::new(0),
             too_complex,
         };
         let body = QualName::new(None, ns!(html), local_name!("body"));
@@ -117,6 +119,7 @@ struct Handle {
 
 struct Sink {
     nodes: RefCell<Vec<Node>>,
+    elements: Cell<usize>,
     too_complex: Rc<Cell<bool>>,
 }
 
@@ -143,6 +146,13 @@ impl Sink {
         }
     }
 
+    fn set_depth(&self, nodes: &mut [Node], id: usize, parent: usize) {
+        nodes[id].depth = nodes[parent].depth + 1;
+        if nodes[id].depth > MAX_DEPTH && matches!(nodes[id].data, Data::Element { .. }) {
+            self.too_complex.set(true);
+        }
+    }
+
     /// Insert before the child at `at`. Adjacent text is joined.
     fn insert(&self, parent: usize, at: usize, child: NodeOrText<Handle>) {
         let id = match child {
@@ -162,11 +172,7 @@ impl Sink {
             }
         };
         let mut nodes = self.nodes.borrow_mut();
-        let depth = nodes[parent].depth + 1;
-        if depth > MAX_DEPTH || nodes.len() > MAX_NODES {
-            self.too_complex.set(true);
-        }
-        nodes[id].depth = depth;
+        self.set_depth(&mut nodes, id, parent);
         nodes[id].parent = Some(parent);
         nodes[parent].children.insert(at, id);
     }
@@ -195,6 +201,10 @@ impl TreeSink for Sink {
         target.name.expanded()
     }
     fn create_element(&self, name: QualName, attrs: Vec<Attribute>, _: ElementFlags) -> Handle {
+        self.elements.set(self.elements.get() + 1);
+        if self.elements.get() > MAX_ELEMENTS {
+            self.too_complex.set(true);
+        }
         self.add(Data::Element {
             name: Rc::new(name),
             attrs: Attrs(
@@ -272,6 +282,7 @@ impl TreeSink for Sink {
         let moved = std::mem::take(&mut nodes[node.id].children);
         for &child in &moved {
             nodes[child].parent = Some(new_parent.id);
+            self.set_depth(&mut nodes, child, new_parent.id);
         }
         nodes[new_parent.id].children.extend(moved);
     }

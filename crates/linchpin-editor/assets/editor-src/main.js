@@ -8,7 +8,7 @@ import { TableRow } from '@tiptap/extension-table-row'
 import { TableCell } from '@tiptap/extension-table-cell'
 import { TableHeader } from '@tiptap/extension-table-header'
 import allowlist from './allowlist.json'
-import { cleanHtml, hasText, isSafeUrl, sanitizeHtml } from './sanitize.js'
+import { hasText, isSafeUrl, sanitizeHtml, sanitizeSaved } from './sanitize.js'
 
 // Content that reaches the editor is cleaned first, so a class is enough to
 // read it back. Nothing here writes a style attribute.
@@ -76,16 +76,22 @@ const HostMarks = Extension.create({
   })],
 })
 
+const TOO_COMPLEX = 'This content is too complex to paste. Paste it as plain text.'
+
 function start(root) {
   const find = selector => root.querySelector(selector)
   const all = selector => [...root.querySelectorAll(selector)]
   const [bar, toolbar, page, plain, rich] = ['.lp-editor-bar', '.lp-editor-toolbar', '.lp-editor-page', '.lp-editor-plain', '.lp-editor-rich'].map(find)
 
   let pasted = null // The last copy and its clean form.
-  const clean = html => pasted?.html === html ? pasted.clean : sanitizeHtml(html)
+  const note = find('.lp-editor-note')
+  function clean(html) {
+    if (pasted?.html === html) return pasted.clean
+    try { return sanitizeHtml(html) } catch { note.textContent = TOO_COMPLEX; return '' }
+  }
   // Browsers join repeated spaces in saved HTML, so some become no-break.
   const savedHtml = () => editor.getHTML()
-    .replace(/ (?= )/g, '\u00a0').replace(/(<(?:p|h[1-3]|br)\b[^>]*>) /g, '$1\u00a0')
+    .replace(/ (?= )/g, '\u00a0').replace(/(<(?:p|h[1-3]|br)\b[^>]*>(?:<[^/][^>]*>)*) /g, '$1\u00a0')
 
   const editor = new Editor({
     element: page,
@@ -103,7 +109,7 @@ function start(root) {
       // Paste and drop both pass here.
       transformPastedHTML: clean,
     },
-    content: sanitizeHtml(rich.value),
+    content: sanitizeSaved(rich.value),
     onUpdate: () => {
       rich.value = savedHtml()
       root.dispatchEvent(new CustomEvent('lp-editor-change', { bubbles: true }))
@@ -112,11 +118,13 @@ function start(root) {
   })
 
   page.addEventListener('paste', event => {
+    note.textContent = ''
     const html = event.clipboardData?.getData('text/html')
     if (!html) return
     const text = event.clipboardData.getData('text/plain')
-    try { pasted = { html, clean: cleanHtml(html) } } catch { pasted = null }
-    if (pasted ? hasText(pasted.clean) : !text) return
+    pasted = null
+    try { pasted = { html, clean: sanitizeHtml(html) } } catch { if (!text) note.textContent = TOO_COMPLEX }
+    if (pasted && hasText(pasted.clean)) return
     // The HTML copy shows no text or is too complex. Use the plain copy.
     event.preventDefault()
     event.stopImmediatePropagation()
@@ -156,18 +164,27 @@ function start(root) {
     menu.hidden = false
     if (name === 'link') fillLink()
     refresh()
-    const left = anchor.getBoundingClientRect().left - bar.getBoundingClientRect().left
-    // Open on the side with more room, and scroll inside that room.
-    const box = bar.getBoundingClientRect()
-    const below = (window.visualViewport?.height ?? innerHeight) - box.bottom
-    menu.style.maxHeight = ''
-    const above = menu.offsetHeight > below && box.top > below
-    menu.classList.toggle('is-above', above)
-    menu.style.maxHeight = `${Math.max(120, Math.min(innerHeight * 0.6, (above ? box.top : below) - 8))}px`
-    menu.style.left = `${Math.max(0, Math.min(left, bar.clientWidth - menu.offsetWidth))}px`
+    placeMenu()
     const items = focusable(menu)
     ;(items.find(item => item.getAttribute('aria-checked') === 'true') ?? items[0])?.focus()
   }
+  // Open on the side with more room, and scroll inside that room.
+  function placeMenu() {
+    const menu = menus.find(item => !item.hidden)
+    if (!menu || !visible(opener)) return
+    const box = bar.getBoundingClientRect()
+    const view = window.visualViewport
+    const top = view?.offsetTop ?? 0
+    const height = view?.height ?? innerHeight
+    const [over, under] = [box.top - top, top + height - box.bottom]
+    menu.style.maxHeight = ''
+    const above = menu.offsetHeight > under && over > under
+    menu.classList.toggle('is-above', above)
+    menu.style.maxHeight = `${Math.max(0, Math.min(height * 0.6, (above ? over : under) - 8))}px`
+    const left = opener.getBoundingClientRect().left - box.left
+    menu.style.left = `${Math.max(0, Math.min(left, bar.clientWidth - menu.offsetWidth))}px`
+  }
+  for (const type of ['resize', 'scroll']) window.visualViewport?.addEventListener(type, placeMenu)
   const focusable = el => [...el.querySelectorAll('button, input')].filter(visible)
 
   // --- Link form ---
@@ -272,6 +289,7 @@ function start(root) {
   document.addEventListener('focusin', event => { lastFocus = event.target })
   document.addEventListener('mousedown', () => { lastFocus = null })
   new ResizeObserver(() => {
+    placeMenu()
     const shown = rowButtons()
     if (opener && !visible(opener)) closeMenus()
     // The focused tool went into More, so the focus goes to More.

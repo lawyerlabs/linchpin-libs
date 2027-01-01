@@ -6,7 +6,7 @@ use std::io::Read;
 fn main() -> std::io::Result<()> {
     let mut html = String::new();
     std::io::stdin().read_to_string(&mut html)?;
-    let document = EditorDocument::new(&html);
+    let document = EditorDocument::new(&html).map_err(std::io::Error::other)?;
     let editor = |id, label, tools| {
         editor_html(&Editor {
             id,

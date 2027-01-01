@@ -13,10 +13,8 @@ mod render;
 mod sanitize;
 
 pub use allowlist::is_safe_url;
-pub use document::EditorDocument;
-pub use plain::to_plain_text;
+pub use document::{EditorDocument, TooComplex};
 pub use render::{Editor, Tools, editor_html};
-pub use sanitize::{sanitize_html, to_email_html};
 
 /// The browser script (Tiptap 3.35.4, MIT). The host serves it from its own
 /// origin and loads it with `<script src="..." defer>`.
