@@ -4,11 +4,17 @@
 use html5ever::interface::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{
-    Attribute, ExpandedName, LocalName, ParseOpts, QualName, local_name, ns, parse_fragment,
+    Attribute, ExpandedName, LocalName, ParseOpts, Parser, QualName, local_name, ns, parse_fragment,
 };
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+
+/// The browser cleaner has the same limits.
+const MAX_DEPTH: usize = 200;
+const MAX_NODES: usize = 200_000;
+/// The limits are checked after each part of this many bytes.
+const CHUNK: usize = 1024;
 
 pub(crate) enum Data {
     Text(String),
@@ -29,6 +35,7 @@ impl Attrs {
 
 pub(crate) struct Node {
     parent: Option<usize>,
+    depth: usize,
     pub children: Vec<usize>,
     pub data: Data,
 }
@@ -38,13 +45,37 @@ pub(crate) struct Dom {
 }
 
 impl Dom {
-    /// Parse as the content of `<body>`.
-    pub fn parse(html: &str) -> Self {
+    /// Parse as the content of `<body>`. `None` means that the input is
+    /// nested too deeply or makes too many nodes. The HTML parsing rules can
+    /// take quadratic time and memory for such input.
+    pub fn parse_untrusted(html: &str) -> Option<Self> {
+        let too_complex = Rc::new(Cell::new(false));
+        let mut parser = Self::parser(Rc::clone(&too_complex));
+        let mut rest = html;
+        while !rest.is_empty() {
+            let (chunk, after) = rest.split_at(rest.floor_char_boundary(CHUNK));
+            parser.process(chunk.into());
+            if too_complex.get() {
+                return None;
+            }
+            rest = after;
+        }
+        let dom = parser.finish();
+        (!too_complex.get()).then_some(dom)
+    }
+
+    /// Parse HTML that `sanitize` wrote. Its depth is already limited.
+    pub fn parse(clean: &str) -> Self {
+        Self::parser(Rc::default()).one(clean)
+    }
+
+    fn parser(too_complex: Rc<Cell<bool>>) -> Parser<Sink> {
         let sink = Sink {
             nodes: RefCell::new(vec![Node::new(Data::Other)]),
+            too_complex,
         };
         let body = QualName::new(None, ns!(html), local_name!("body"));
-        parse_fragment(sink, ParseOpts::default(), body, Vec::new(), true).one(html)
+        parse_fragment(sink, ParseOpts::default(), body, Vec::new(), true)
     }
 
     pub fn node(&self, id: usize) -> &Node {
@@ -64,6 +95,7 @@ impl Node {
     fn new(data: Data) -> Self {
         Self {
             parent: None,
+            depth: 0,
             children: Vec::new(),
             data,
         }
@@ -85,6 +117,7 @@ struct Handle {
 
 struct Sink {
     nodes: RefCell<Vec<Node>>,
+    too_complex: Rc<Cell<bool>>,
 }
 
 impl Sink {
@@ -129,6 +162,11 @@ impl Sink {
             }
         };
         let mut nodes = self.nodes.borrow_mut();
+        let depth = nodes[parent].depth + 1;
+        if depth > MAX_DEPTH || nodes.len() > MAX_NODES {
+            self.too_complex.set(true);
+        }
+        nodes[id].depth = depth;
         nodes[id].parent = Some(parent);
         nodes[parent].children.insert(at, id);
     }

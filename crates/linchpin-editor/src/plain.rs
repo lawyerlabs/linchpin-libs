@@ -10,7 +10,12 @@ pub fn to_plain_text(input: &str) -> String {
     let dom = Dom::parse(&sanitize_html(input));
     let mut out = String::new();
     write(&dom, dom.top(), &mut out);
-    out.trim_end_matches('\n').to_string()
+    without_last_break(&out).to_string()
+}
+
+/// The end of a block is one line break. Others were written by the author.
+fn without_last_break(text: &str) -> &str {
+    text.strip_suffix('\n').unwrap_or(text)
 }
 
 fn write(dom: &Dom, nodes: &[usize], out: &mut String) {
@@ -34,7 +39,7 @@ fn write(dom: &Dom, nodes: &[usize], out: &mut String) {
             "p" | "div" | "h1" | "h2" | "h3" | "blockquote" => {
                 start_line(out);
                 let text = inner();
-                out.push_str(text.trim_end_matches('\n'));
+                out.push_str(without_last_break(&text));
                 out.push('\n');
             }
             "ul" | "ol" => {
@@ -57,7 +62,7 @@ fn write(dom: &Dom, nodes: &[usize], out: &mut String) {
                     };
                     number += 1;
                     out.push_str(&marker);
-                    out.push_str(&text.trim_matches('\n').replace('\n', "\n  "));
+                    out.push_str(&without_last_break(&text).replace('\n', "\n  "));
                     out.push('\n');
                 }
             }
@@ -73,7 +78,7 @@ fn write(dom: &Dom, nodes: &[usize], out: &mut String) {
                     .map(|&cell| {
                         let mut text = String::new();
                         write(dom, &dom.node(cell).children, &mut text);
-                        text.trim_matches('\n').replace('\n', " / ")
+                        without_last_break(&text).replace('\n', " / ")
                     })
                     .collect();
                 out.push_str(&cells.join("\t"));

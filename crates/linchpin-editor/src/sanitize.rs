@@ -4,7 +4,7 @@
 //! attributes and the allowlist classes are written again. Text is never
 //! removed, except the content of script, style and similar elements.
 
-use crate::allowlist::{GROUPS, Group, is_safe_url};
+use crate::allowlist::{GROUPS, Group, digits, is_safe_url};
 use crate::dom::{Attrs, Data, Dom};
 use linchpin_html::html_escape;
 
@@ -28,34 +28,58 @@ enum Output {
 /// Class-only HTML that is safe to save and to show under
 /// `style-src 'self'`. Cleaning the result again does not change it.
 ///
-/// Limit the request size before this call. The HTML parsing rules take
-/// quadratic time for deeply nested blocks.
+/// Input that is nested more than 200 levels, or makes more than 200,000
+/// nodes, keeps only its text. This limits the time and memory.
 pub fn sanitize_html(input: &str) -> String {
     // Removing a tag can change how the rest nests. The second pass writes
     // the form that a browser would read back.
-    serialize(&serialize(input, Output::Saved), Output::Saved)
+    let first = Dom::parse_untrusted(input).unwrap_or_else(|| Dom::parse(&without_tags(input)));
+    serialize(
+        &Dom::parse(&serialize(&first, Output::Saved)),
+        Output::Saved,
+    )
+}
+
+/// Every `<...>` becomes a space.
+fn without_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some((text, tag)) = rest.split_once('<') {
+        let Some((_, after)) = tag.split_once('>') else {
+            break;
+        };
+        out.push_str(text);
+        out.push(' ');
+        rest = after;
+    }
+    out + rest
 }
 
 /// Email HTML with inline styles and no classes. The input is cleaned first.
 pub fn to_email_html(input: &str) -> String {
     format!(
         "<div style=\"font-family:Arial, sans-serif;font-size:14px;color:#1c2833\">{}</div>",
-        serialize(&sanitize_html(input), Output::Email)
+        serialize(&Dom::parse(&sanitize_html(input)), Output::Email)
     )
 }
 
-fn serialize(input: &str, output: Output) -> String {
+fn serialize(dom: &Dom, output: Output) -> String {
     enum Step {
-        Node(usize),
+        /// A node, and whether its spaces and line breaks count.
+        Node(usize, bool),
         Close(&'static str),
     }
-    let dom = Dom::parse(input);
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::new();
     let mut depth = 0;
-    let mut steps: Vec<Step> = dom.top().iter().rev().map(|&id| Step::Node(id)).collect();
+    let mut steps: Vec<Step> = dom
+        .top()
+        .iter()
+        .rev()
+        .map(|&id| Step::Node(id, false))
+        .collect();
     while let Some(step) = steps.pop() {
-        let id = match step {
-            Step::Node(id) => id,
+        let (id, spaced) = match step {
+            Step::Node(id, spaced) => (id, spaced),
             Step::Close(tag) => {
                 depth -= 1;
                 out.push_str(&format!("</{tag}>"));
@@ -65,7 +89,8 @@ fn serialize(input: &str, output: Output) -> String {
         let node = dom.node(id);
         let attrs = match &node.data {
             Data::Text(text) => {
-                out.push_str(&html_escape(text));
+                let text = html_escape(text);
+                out.push_str(&if spaced { spaced_text(&text) } else { text });
                 continue;
             }
             Data::Element { attrs, .. } => attrs,
@@ -89,22 +114,48 @@ fn serialize(input: &str, output: Output) -> String {
                 out.push_str("<br>");
             }
         }
-        steps.extend(node.children.iter().rev().map(|&id| Step::Node(id)));
+        let spaced = match style(attrs, "white-space").as_str() {
+            "pre" | "pre-wrap" | "break-spaces" => true,
+            "" => spaced || source == "pre",
+            _ => false,
+        };
+        steps.extend(node.children.iter().rev().map(|&id| Step::Node(id, spaced)));
     }
     out
+}
+
+/// Line breaks become `<br>` and repeated spaces become no-break spaces, so
+/// that preformatted text keeps its rows and columns in a paragraph.
+fn spaced_text(escaped: &str) -> String {
+    escaped
+        .replace('\t', "    ")
+        .split('\n')
+        .enumerate()
+        .map(|(row, line)| {
+            let mut line = line.replace("  ", "\u{a0}\u{a0}");
+            if row > 0 && line.starts_with(' ') {
+                line.replace_range(..1, "\u{a0}");
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("<br>")
+}
+
+/// The last value of a style property, or an empty string.
+fn style(attrs: &Attrs, property: &str) -> String {
+    declarations(attrs)
+        .filter(|(key, _)| key == property)
+        .map(|(_, value)| value)
+        .last()
+        .unwrap_or_default()
 }
 
 /// The tags to write for a source element, from outer to inner. An unknown
 /// inline element gives none. An unknown block becomes `div`, so that its
 /// text does not join the text beside it.
 fn output_tags(tag: &str, attrs: &Attrs) -> Vec<&'static str> {
-    let style = |property: &str| {
-        declarations(attrs)
-            .filter(|(key, _)| key == property)
-            .map(|(_, value)| value)
-            .last()
-            .unwrap_or_default()
-    };
+    let style = |property| style(attrs, property);
     vec![match tag {
         // Google Docs puts a whole copy in <b style="font-weight:normal">.
         "b" | "strong" if matches!(style("font-weight").as_str(), "normal" | "400") => {
@@ -118,7 +169,7 @@ fn output_tags(tag: &str, attrs: &Attrs) -> Vec<&'static str> {
             // Google Docs writes bold, italic and lines as styles.
             let mut tags = vec!["span"];
             let weight = style("font-weight");
-            if weight == "bold" || weight.parse::<u32>().is_ok_and(|w| w >= 600) {
+            if weight == "bold" || digits(&weight).is_some_and(|w| w >= 600) {
                 tags.push("strong");
             }
             if style("font-style") == "italic" {
@@ -248,8 +299,7 @@ fn declarations(attrs: &Attrs) -> impl Iterator<Item = (String, String)> {
 
 fn push_number(out: &mut String, attrs: &Attrs, name: &str, min: u32, max: u32) {
     if let Some(value) = attrs.get(name)
-        && value.bytes().all(|b| b.is_ascii_digit())
-        && let Ok(number) = value.parse::<u32>()
+        && let Some(number) = digits(value)
         && (min..=max).contains(&number)
     {
         out.push_str(&format!(" {name}=\"{number}\""));

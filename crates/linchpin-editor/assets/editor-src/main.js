@@ -8,7 +8,7 @@ import { TableRow } from '@tiptap/extension-table-row'
 import { TableCell } from '@tiptap/extension-table-cell'
 import { TableHeader } from '@tiptap/extension-table-header'
 import allowlist from './allowlist.json'
-import { hasText, isSafeUrl, sanitizeHtml } from './sanitize.js'
+import { cleanHtml, hasText, isSafeUrl, sanitizeHtml } from './sanitize.js'
 
 // Content that reaches the editor is cleaned first, so a class is enough to
 // read it back. Nothing here writes a style attribute.
@@ -43,13 +43,15 @@ const ClassTable = Table.extend({ renderHTML: () => ['table', { class: 'lp-table
   .configure({ resizable: false, View: null })
 
 // Host marks are decorations. They are not part of the document.
+// Only ASCII letters, so that the length of the text does not change.
+const lower = letter => letter.toLowerCase()
 const marksKey = new PluginKey('lpMarks')
 function findPhrases(doc, phrases) {
   const found = []
   doc.descendants((node, pos) => {
     if (!node.isTextblock) return
     // One character for each position, so offsets match the document.
-    const text = node.textBetween(0, node.content.size, '\n', '\ufffc').toLowerCase()
+    const text = node.textBetween(0, node.content.size, '\n', '\ufffc').replace(/[A-Z]/g, lower)
     for (const phrase of phrases) {
       for (let at = text.indexOf(phrase); at >= 0; at = text.indexOf(phrase, at + phrase.length)) {
         found.push(Decoration.inline(pos + 1 + at, pos + 1 + at + phrase.length, { class: 'lp-mark' }))
@@ -79,6 +81,12 @@ function start(root) {
   const all = selector => [...root.querySelectorAll(selector)]
   const [bar, toolbar, page, plain, rich] = ['.lp-editor-bar', '.lp-editor-toolbar', '.lp-editor-page', '.lp-editor-plain', '.lp-editor-rich'].map(find)
 
+  let pasted = null // The last copy and its clean form.
+  const clean = html => pasted?.html === html ? pasted.clean : sanitizeHtml(html)
+  // Browsers join repeated spaces in saved HTML, so some become no-break.
+  const savedHtml = () => editor.getHTML()
+    .replace(/ (?= )/g, '\u00a0').replace(/(<(?:p|h[1-3]|br)\b[^>]*>) /g, '$1\u00a0')
+
   const editor = new Editor({
     element: page,
     injectCSS: false,
@@ -93,11 +101,11 @@ function start(root) {
     editorProps: {
       attributes: { role: 'textbox', 'aria-multiline': 'true', 'aria-label': plain.getAttribute('aria-label') },
       // Paste and drop both pass here.
-      transformPastedHTML: sanitizeHtml,
+      transformPastedHTML: clean,
     },
     content: sanitizeHtml(rich.value),
     onUpdate: () => {
-      rich.value = editor.getHTML()
+      rich.value = savedHtml()
       root.dispatchEvent(new CustomEvent('lp-editor-change', { bubbles: true }))
     },
     onTransaction: () => refresh(),
@@ -106,18 +114,17 @@ function start(root) {
   page.addEventListener('paste', event => {
     const html = event.clipboardData?.getData('text/html')
     if (!html) return
-    let clean = ''
-    try { clean = sanitizeHtml(html) } catch { /* Use the plain copy. */ }
-    if (hasText(clean)) return
-    // The HTML copy shows no text, so use the plain copy.
+    const text = event.clipboardData.getData('text/plain')
+    try { pasted = { html, clean: cleanHtml(html) } } catch { pasted = null }
+    if (pasted ? hasText(pasted.clean) : !text) return
+    // The HTML copy shows no text or is too complex. Use the plain copy.
     event.preventDefault()
     event.stopImmediatePropagation()
-    const text = event.clipboardData.getData('text/plain')
     if (text) editor.view.pasteText(text)
   }, true)
 
   root.addEventListener('lp-editor-marks', event => {
-    const phrases = [...event.detail].map(phrase => String(phrase).toLowerCase()).filter(Boolean)
+    const phrases = [...event.detail].map(phrase => String(phrase).replace(/[A-Z]/g, lower)).filter(Boolean)
     editor.view.dispatch(editor.state.tr.setMeta(marksKey, phrases))
   })
 
@@ -150,6 +157,13 @@ function start(root) {
     if (name === 'link') fillLink()
     refresh()
     const left = anchor.getBoundingClientRect().left - bar.getBoundingClientRect().left
+    // Open on the side with more room, and scroll inside that room.
+    const box = bar.getBoundingClientRect()
+    const below = (window.visualViewport?.height ?? innerHeight) - box.bottom
+    menu.style.maxHeight = ''
+    const above = menu.offsetHeight > below && box.top > below
+    menu.classList.toggle('is-above', above)
+    menu.style.maxHeight = `${Math.max(120, Math.min(innerHeight * 0.6, (above ? box.top : below) - 8))}px`
     menu.style.left = `${Math.max(0, Math.min(left, bar.clientWidth - menu.offsetWidth))}px`
     const items = focusable(menu)
     ;(items.find(item => item.getAttribute('aria-checked') === 'true') ?? items[0])?.focus()
@@ -254,8 +268,14 @@ function start(root) {
     for (const item of toolbar.querySelectorAll('button')) item.tabIndex = item === button ? 0 : -1
   }
   toolbar.addEventListener('focusin', event => { const button = event.target.closest('button'); if (button) setStop(button) })
+  let lastFocus = null
+  document.addEventListener('focusin', event => { lastFocus = event.target })
+  document.addEventListener('mousedown', () => { lastFocus = null })
   new ResizeObserver(() => {
     const shown = rowButtons()
+    if (opener && !visible(opener)) closeMenus()
+    // The focused tool went into More, so the focus goes to More.
+    if (bar.contains(lastFocus) && !visible(lastFocus)) shown.at(-1)?.focus()
     if (shown.length && !shown.some(button => button.tabIndex === 0)) setStop(shown[0])
   }).observe(bar)
   bar.addEventListener('keydown', event => {
@@ -270,7 +290,8 @@ function start(root) {
     const at = items.indexOf(event.target)
     if (at < 0) return
     const inGrid = event.target.dataset.grid
-    const step = { ArrowRight: 1, ArrowLeft: -1, ...(menu ? { ArrowDown: inGrid ? 7 : 1, ArrowUp: inGrid ? -7 : -1 } : {}) }[event.key]
+    const columns = items.filter(item => item.dataset.grid?.endsWith('x1')).length
+    const step = { ArrowRight: 1, ArrowLeft: -1, ...(menu ? { ArrowDown: inGrid ? columns : 1, ArrowUp: inGrid ? -columns : -1 } : {}) }[event.key]
     let next = { Home: 0, End: items.length - 1 }[event.key]
     if (step) {
       next = at + step
@@ -309,7 +330,7 @@ function start(root) {
   }
 
   // From here the rich field is sent, and the plain field is not.
-  rich.value = editor.getHTML()
+  rich.value = savedHtml()
   rich.disabled = false
   plain.disabled = true
   plain.hidden = true

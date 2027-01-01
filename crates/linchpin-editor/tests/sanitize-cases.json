@@ -24,5 +24,8 @@
   ["unsafe links go", "<a href=\"javascript:alert(1)\">a</a><a href=\"java&#10;script:x\">b</a><a href=\"//evil.test\">c</a><a href=\"data:text/html,x\">d</a><a href=\"javascript&#58;x\">e</a>", "<a>a</a><a>b</a><a>c</a><a>d</a><a>e</a>"],
   ["incomplete links go", "<a href=\"https:example.test\">a</a><a href=\"https:/example.test\">b</a><a href=\"https://\">c</a><a href=\"https://:80/\">d</a><a href=\"https://good.test@evil.test/\">e</a><a href=\"https://a\\b.test\">f</a><a href=\"mailto:x\">g</a><a href=\"/path\">h</a>", "<a>a</a><a>b</a><a>c</a><a>d</a><a>e</a><a>f</a><a>g</a><a>h</a>"],
   ["empty wrappers stay empty", "<p><script>drop</script></p>", "<p></p>"],
+  ["preformatted text keeps rows and columns", "<pre>Account  Debit\nTrust\t100\n x</pre>", "<div>Account\u00a0\u00a0Debit<br>Trust\u00a0\u00a0\u00a0\u00a0100<br>\u00a0x</div>"],
+  ["white-space style", "<p style=\"white-space:pre-wrap\">a  b<span style=\"white-space:normal\">c  d</span></p>", "<p>a\u00a0\u00a0b<span>c  d</span></p>"],
+  ["signed numbers are not styles", "<span style=\"font-weight:+700;color:rgb(+179,38,30)\">x</span>", "<span>x</span>"],
   ["removed tags settle in one pass", "<p><button><p>x</p></button></p>", "<p></p><p>x</p><p></p>"]
 ]

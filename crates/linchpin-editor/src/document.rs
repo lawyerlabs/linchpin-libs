@@ -17,12 +17,18 @@ impl EditorDocument {
         }
     }
 
-    /// One paragraph for each line.
+    /// One paragraph for each line. `plain_text` gives the same lines back.
     pub fn from_plain_text(text: &str) -> Self {
+        if text.is_empty() {
+            return Self::default();
+        }
         Self::new(
             &text
-                .lines()
-                .map(|line| format!("<p>{}</p>", html_escape(line)))
+                .split('\n')
+                .map(|line| line.trim_end_matches('\r'))
+                // A no-break space keeps repeated and leading spaces.
+                .map(|line| line.replace("  ", "\u{a0}\u{a0}"))
+                .map(|line| format!("<p>{}</p>", html_escape(&line)))
                 .collect::<String>(),
         )
     }

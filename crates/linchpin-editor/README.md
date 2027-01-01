@@ -33,14 +33,14 @@ Put `editor_html` in a form. Serve `EDITOR_JS`, `EDITOR_CSS` and
 `EDITOR_JS_LICENCES` from the same origin as the page. Load the script with
 `defer`. `examples/host.rs` prints a full page.
 
-- **Limit the request size** before you call the crate. The HTML parsing rules
-  take quadratic time for deeply nested blocks.
+- Limit the request size in the host, as for any form. HTML that is nested more
+  than 200 levels, or makes more than 200,000 nodes, keeps only its text.
 - The browser sends one field: the rich field when the script runs, and the
   plain field when it does not. `EditorDocument::from_form` reads both. A save
   without the script replaces the formatted text with plain text.
 - `Tools::All` shows one row at every width. Tools that do not fit go into
   More. Widths of the toolbar: 780 px for all tools, 460 px for a side panel,
-  and a phone set below that. A touch screen gets 44 px buttons.
+  and a phone set below that. These widths are larger on a touch screen. A touch screen gets 44 px buttons.
 - `Tools::Basic` has bold, italic, bulleted list and link.
 - Show saved HTML in an element with the class `lp-content`.
 - The stylesheet reads the host tokens (for example `--surface-canvas` and

@@ -35,6 +35,7 @@ pub struct Editor<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum From {
     Any,
+    Small,
     Phone,
     Side,
     Full,
@@ -44,6 +45,7 @@ impl From {
     fn name(self) -> &'static str {
         match self {
             Self::Any => "any",
+            Self::Small => "small",
             Self::Phone => "phone",
             Self::Side => "side",
             Self::Full => "full",
@@ -152,7 +154,7 @@ const TOOLS: &[&[Tool]] = &[
             "color",
             "Text colour",
             "",
-            From::Any,
+            From::Small,
             Does::Menu,
             "M7.5 15L12 4l4.5 11M9 11.500h6",
         ),
@@ -316,13 +318,17 @@ fn behaviour(tool: &Tool, id: &str) -> String {
     }
 }
 
+fn title(tool: &Tool) -> String {
+    if tool.keys.is_empty() {
+        tool.label.to_string()
+    } else {
+        format!("{} ({})", tool.label, tool.keys)
+    }
+}
+
 fn row_button(tool: &Tool, id: &str) -> String {
     let (name, label) = (tool.name, tool.label);
-    let title = if tool.keys.is_empty() {
-        label.to_string()
-    } else {
-        format!("{label} ({})", tool.keys)
-    };
+    let title = title(tool);
     let pressed = match tool.does {
         Does::Toggle => " aria-pressed=\"false\"",
         _ => "",
@@ -358,9 +364,10 @@ fn more_menu(id: &str) -> String {
                 _ => "menuitem",
             };
             format!(
-                "<button type=\"button\" class=\"lp-editor-item lp-until-{from}\" role=\"{role}\" {behaviour}>{icon}<span>{label}</span></button>",
+                "<button type=\"button\" class=\"lp-editor-item lp-until-{from}\" role=\"{role}\" {behaviour} title=\"{title}\">{icon}<span>{label}</span></button>",
                 from = tool.from.name(),
                 behaviour = behaviour(tool, id),
+                title = title(tool),
                 icon = icon(tool.icon),
                 label = tool.label,
             )

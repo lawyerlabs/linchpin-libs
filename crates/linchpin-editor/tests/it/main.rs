@@ -52,14 +52,14 @@ fn the_browser_uses_the_same_allowlist() {
 
 #[test]
 fn deep_nesting_keeps_the_text_and_does_not_overflow() {
-    // The first two are linear in the parser, so they can be much deeper.
     for (tag, depth) in [
+        ("b", 150),
         ("b", 20_000),
         ("span", 20_000),
-        ("div", 500),
-        ("table><tr><td", 500),
-        ("ul><li", 500),
-        ("blockquote", 500),
+        ("div", 50_000),
+        ("table><tr><td", 20_000),
+        ("ul><li", 20_000),
+        ("blockquote", 20_000),
     ] {
         let input = format!("{}deep", format!("<{tag}>").repeat(depth));
         let document = EditorDocument::new(&input);
@@ -67,6 +67,18 @@ fn deep_nesting_keeps_the_text_and_does_not_overflow() {
         assert!(document.email_html().contains("deep"), "{tag}");
         assert_eq!(sanitize_html(document.saved_html()), document.saved_html());
     }
+}
+
+#[test]
+fn reopened_formatting_cannot_multiply_the_nodes() {
+    // Each paragraph opens all the unclosed tags again.
+    let open: String = (0..150).map(|n| format!("<b id={n}>")).collect();
+    let html = sanitize_html(&format!("<p>{open}{}", "<p>x".repeat(50_000)));
+    assert!(
+        html.contains('x') && html.len() < 1_000_000,
+        "{}",
+        html.len()
+    );
 }
 
 #[test]
@@ -110,6 +122,8 @@ fn plain_text_keeps_the_structure() {
             "Quote (https://example.test/q) https://example.test",
         ),
         ("<div>\n  <p>A\n  b</p>\n  <p>C</p>\n</div>", "A b\nC"),
+        ("<p>First<br><br></p><p>Next</p>", "First\n\nNext"),
+        ("<pre>a  b\n  c\n</pre><p>d</p>", "a  b\n  c\nd"),
         ("<p>a  b&nbsp;c &lt;d&gt;</p>", "a  b c <d>"),
     ] {
         assert_eq!(to_plain_text(html), expected, "{html}");
@@ -126,6 +140,9 @@ fn a_form_gives_one_document() {
         "<p>1 &lt; 2 &amp; &lt;b&gt;</p><p></p><p>end</p>"
     );
     assert_eq!(plain.plain_text(), "1 < 2 & <b>\n\nend");
+    for text in ["A\n", "A\n\n", "\n\nA", "a   b\n  c", "\n"] {
+        assert_eq!(EditorDocument::from_plain_text(text).plain_text(), text);
+    }
     assert_eq!(EditorDocument::from_form(None, None).saved_html(), "");
 }
 
@@ -198,7 +215,7 @@ fn every_tool_has_a_name_and_can_be_reached() {
     assert_eq!(row.matches("<button").count(), names.len());
     assert_eq!(row.matches("title=\"").count(), names.len());
     // A tool that can leave the row has a place in More.
-    for size in ["phone", "side", "full"] {
+    for size in ["small", "phone", "side", "full"] {
         assert_eq!(
             row.matches(&format!("lp-from-{size}")).count(),
             menus.matches(&format!("lp-until-{size}")).count(),

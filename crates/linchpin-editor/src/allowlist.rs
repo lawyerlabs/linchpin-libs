@@ -126,13 +126,21 @@ fn normalize(property: &str, value: &str) -> Option<String> {
             };
             let parts = list
                 .split(',')
-                .map(|part| part.trim().parse::<u8>().ok())
+                .map(|part| digits(part.trim()).filter(|&n| n <= 255))
                 .collect::<Option<Vec<_>>>()?;
             let [r, g, b] = parts[..] else { return None };
             Some(format!("#{r:02x}{g:02x}{b:02x}"))
         }
         _ => Some(value),
     }
+}
+
+/// An unsigned number. `str::parse` also takes a plus sign.
+pub(crate) fn digits(value: &str) -> Option<u32> {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| value.parse().ok())?
 }
 
 /// A link is safe only when it is a complete `http://` or `https://`

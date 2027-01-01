@@ -56,7 +56,7 @@ async function open(html, run, { width = 1100, panel, js = true, touch = false, 
   const tools = {
     page,
     html: () => page.$eval('#message .lp-editor-rich', e => e.value),
-    select: (from, to) => page.$eval(SEEN, (e, a, b) => e.editor.chain().focus().setTextSelection({ from: a, to: b }).run(), from, to),
+    select: (from, to) => page.$eval(SEEN, (e, a, b) => { e.editor.view.focus(); e.editor.commands.setTextSelection({ from: a, to: b }) }, from, to),
     paste: (htmlCopy, text = '') => page.$eval(SEEN, (e, h, t) => {
       const data = new DataTransfer()
       if (h) data.setData('text/html', h)
@@ -207,6 +207,60 @@ describe('editor', { concurrency: 4 }, () => {
     assert.match(await html(), /WRAPPER &lt;b&gt;.*second.*BARE/)
   }))
 
+  test('paste uses the plain copy when the HTML is too complex', () => open('', async ({ html, paste }) => {
+    await paste('<div>'.repeat(20000) + 'rich', 'plain copy')
+    assert.match(await html(), /^<p>plain copy<\/p>$/)
+  }))
+
+  test('spaces and rows stay after save and reopen', () => open('', async ({ page, html, paste }) => {
+    await paste('<pre>Account  Debit\nTrust     100</pre>', 'x')
+    await page.$eval(SEEN, e => e.editor.view.focus())
+    await page.keyboard.type('   end')
+    const spaces = value => value.replaceAll('&nbsp;', '\u00a0')
+    const first = spaces(await html())
+    assert.match(first.replaceAll('\u00a0', ' '), /Account {2}Debit<br>Trust {5}100 {3}end/)
+    assert.equal(/name="message_html" value="([^"]*)"/.exec(host(first).toString())[1].replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&quot;', '"'), first)
+    await open(first, async again => assert.equal(spaces(await again.html()), first))
+  }))
+
+  for (const touch of [false, true]) test(`the row fits at every width${touch ? ', touch' : ''}`, () => open('<p>x</p>', async ({ page }) => {
+    const bad = await page.evaluate(async () => {
+      const found = []
+      const [form, bar] = ['form', '#message .lp-editor-toolbar'].map(s => document.querySelector(s))
+      for (let width = 240; width <= 1000; width += 2) {
+        form.style.width = `${width}px`
+        const all = [...bar.querySelectorAll('button')].filter(b => b.getClientRects().length).map(b => b.getBoundingClientRect())
+        if (Math.max(...all.map(b => b.right)) > bar.getBoundingClientRect().right + 0.5 || new Set(all.map(b => b.top)).size > 1) found.push(width)
+      }
+      return found
+    })
+    assert.deepEqual(bad, [])
+  }, { touch }))
+
+  test('a menu near the bottom edge stays on the screen', () => open('<p>x</p>', async ({ page, tool }) => {
+    await page.setViewport({ width: 390, height: 620, hasTouch: true, isMobile: true })
+    await page.$eval('form', e => { e.style.marginTop = '550px' })
+    for (const name of ['table', 'color', 'more', 'link']) {
+      await tool(name)
+      const box = await page.$eval(`#message-${name}`, e => { const r = e.getBoundingClientRect(); return [r.top, innerHeight - r.bottom, r.left, innerWidth - r.right, scrollY] })
+      assert.ok(box.every(n => n >= 0), `${name} ${box}`)
+      if (name === 'table') {
+        const cells = await page.$$eval('#message [data-grid]', all => all.map(e => e.getBoundingClientRect()).filter(r => r.width).map(r => Math.min(r.width, r.height)))
+        assert.equal(cells.length, 25)
+        assert.ok(Math.min(...cells) >= 44)
+      }
+      await page.keyboard.press('Escape')
+    }
+  }, { width: 390, touch: true }))
+
+  test('the focus goes to More when a tool leaves the row', () => open('<p>x</p>', async ({ page, select }) => {
+    await select(1, 1)
+    await page.keyboard.down('Shift'); await page.keyboard.press('Tab'); await page.keyboard.up('Shift')
+    await page.keyboard.press('End')
+    await page.$eval('form', e => { e.style.width = '400px' })
+    await page.waitForFunction(() => document.activeElement.matches('#message .lp-tool-more'), { timeout: 3000 })
+  }))
+
   test('copy and paste inside the editor', () => open('<p><strong>Bold</strong> text</p><table><tr><td>A</td><td>B</td></tr></table><p>end</p>', async ({ page, html }) => {
     await page.focus(SEEN)
     const press = async key => { await page.keyboard.down('Control'); await page.keyboard.press(key); await page.keyboard.up('Control') }
@@ -295,6 +349,9 @@ describe('editor', { concurrency: 4 }, () => {
     assert.equal(await html(), before)
     await page.focus(SEEN); await page.keyboard.press('End'); await page.keyboard.type('!')
     assert.doesNotMatch(await html(), /lp-mark/)
+    await page.keyboard.type('\u0130X')
+    await page.$eval('#message', e => e.dispatchEvent(new CustomEvent('lp-editor-marks', { detail: ['x'] })))
+    assert.equal(await page.$eval(`${SEEN} .lp-mark`, e => e.textContent), 'X')
     await page.$eval('#message', e => e.dispatchEvent(new CustomEvent('lp-editor-marks', { detail: [] })))
     assert.equal(await page.$(`${SEEN} .lp-mark`), null)
   }))
