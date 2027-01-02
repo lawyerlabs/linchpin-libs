@@ -70,6 +70,8 @@ pub enum ProviderErrorKind {
     Timeout,
     TooLarge,
     Cancelled,
+    OutcomeUnknown,
+    Refused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +93,8 @@ impl fmt::Display for ProviderError {
             ProviderErrorKind::Timeout => "model provider timed out",
             ProviderErrorKind::TooLarge => "model provider response too large",
             ProviderErrorKind::Cancelled => "model request cancelled",
+            ProviderErrorKind::OutcomeUnknown => "request sent, outcome unknown",
+            ProviderErrorKind::Refused => "provider refused the request",
         };
         f.write_str(text)
     }
