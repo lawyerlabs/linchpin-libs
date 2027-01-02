@@ -4,7 +4,7 @@
 
 `assets/editor.js` is built with esbuild 0.28.2 (MIT, not shipped) from
 `assets/editor-src/` and the packages in `assets/package-lock.json`. The main
-packages are Tiptap 3.35.4 (MIT), ProseMirror (MIT) and parse5 8.0.0 (MIT).
+packages are Tiptap 3.35.4 (MIT), ProseMirror (MIT) and parse5 8.1.1 (MIT).
 [`assets/THIRD-PARTY-NOTICES.txt`](assets/THIRD-PARTY-NOTICES.txt) has the
 version and full licence of each package in the script. The build writes it.
 `puppeteer-core` 26.3.0 (Apache-2.0) is for the browser test only.
