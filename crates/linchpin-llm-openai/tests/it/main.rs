@@ -1,5 +1,5 @@
 use linchpin_llm::{ClientConfig, Message as ChatMessage, ProviderErrorKind};
-use linchpin_llm_openai::{EndpointError, OpenAiClient as LocalAiClient};
+use linchpin_llm_openai::{ChatResponse, EndpointError, OpenAiClient as LocalAiClient};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::ops::ControlFlow;
@@ -97,6 +97,14 @@ fn chat_client(port: u16) -> LocalAiClient {
 
 fn chat_extra() -> serde_json::Map<String, serde_json::Value> {
     serde_json::Map::new()
+}
+
+fn chat_ok_for(body: &str) -> ChatResponse {
+    let port = serve_once(
+        http_json_response("200 OK", body),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    chat_client(port).chat(&[], 100, chat_extra()).unwrap()
 }
 
 fn chat_err_for(body: &str) -> ProviderErrorKind {
@@ -568,7 +576,7 @@ fn chat_happy_path() {
     let resp = chat_client(port)
         .chat(&[ChatMessage::User("hi".into())], 100, chat_extra())
         .unwrap();
-    assert_eq!(resp.text, "Hello!");
+    assert_eq!(resp.text.as_deref(), Some("Hello!"));
     assert_eq!(resp.usage, None);
     assert_eq!(resp.model, None);
     assert_eq!(resp.provider, None);
@@ -582,7 +590,7 @@ fn chat_returns_usage_model_and_provider() {
         Arc::new(AtomicUsize::new(0)),
     );
     let resp = chat_client(port).chat(&[], 100, chat_extra()).unwrap();
-    assert_eq!(resp.text, "Sure");
+    assert_eq!(resp.text.as_deref(), Some("Sure"));
     let u = resp.usage.unwrap();
     assert_eq!(
         (u.input_tokens, u.output_tokens, u.total_tokens),
@@ -625,24 +633,48 @@ fn chat_extra_fields_appear_on_the_wire() {
     let mut extra = serde_json::Map::new();
     extra.insert("provider".into(), serde_json::json!("openrouter"));
     extra.insert("extra_int".into(), serde_json::json!(42));
-    // No reserved keys: model, messages, stream, max_tokens cause errors.
     let resp = chat_client(port).chat(&[], 200, extra).unwrap();
-    assert_eq!(resp.text, "OK");
+    assert_eq!(resp.text.as_deref(), Some("OK"));
     server.join().unwrap();
 }
 
 #[test]
-fn chat_refuses_finish_reason_other_than_stop() {
+fn chat_early_stop_has_no_text_but_keeps_usage() {
     for reason in ["length", "content_filter", "tool_calls"] {
         let body = format!(
-            r##"{{"choices":[{{"index":0,"message":{{"role":"assistant","content":"x"}},"finish_reason":"{reason}"}}]}}"##
+            r##"{{"choices":[{{"index":0,"message":{{"role":"assistant","content":"x"}},"finish_reason":"{reason}"}}],"usage":{{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}},"model":"m"}}"##
         );
-        assert_eq!(
-            chat_err_for(&body),
-            ProviderErrorKind::BadResponse,
-            "reason={reason}"
-        );
+        let resp = chat_ok_for(&body);
+        assert_eq!(resp.text, None, "reason={reason}");
+        assert_eq!(resp.usage.unwrap().output_tokens, 3, "reason={reason}");
+        assert_eq!(resp.model.as_deref(), Some("m"), "reason={reason}");
     }
+}
+
+#[test]
+fn chat_inconsistent_usage_is_dropped_but_text_is_kept() {
+    let resp = chat_ok_for(
+        r##"{"choices":[{"index":0,"message":{"role":"assistant","content":"x"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":1}}"##,
+    );
+    assert_eq!(resp.text.as_deref(), Some("x"));
+    assert_eq!(resp.usage, None);
+}
+
+#[test]
+fn chat_without_choices_is_bad_response() {
+    assert_eq!(
+        chat_err_for(r##"{"model":"m"}"##),
+        ProviderErrorKind::BadResponse
+    );
+}
+
+#[test]
+fn chat_refused_connection_is_unavailable() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let err = chat_client(port).chat(&[], 100, chat_extra()).unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Unavailable);
 }
 
 #[test]
@@ -652,33 +684,33 @@ fn chat_refuses_embedded_error() {
 }
 
 #[test]
-fn chat_refuses_refusal() {
+fn chat_refusal_has_no_text() {
     let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":"I cannot answer","refusal":"blocked"},"finish_reason":"stop"}]}"##;
-    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+    assert_eq!(chat_ok_for(body).text, None);
 }
 
 #[test]
-fn chat_refuses_tool_calls() {
+fn chat_tool_calls_have_no_text() {
     let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","function":{"name":"x","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"##;
-    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+    assert_eq!(chat_ok_for(body).text, None);
 }
 
 #[test]
-fn chat_refuses_zero_or_multiple_choices() {
+fn chat_zero_or_multiple_choices_have_no_text() {
     let body = r##"{"choices":[],"model":"x"}"##;
-    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+    assert_eq!(chat_ok_for(body).text, None);
 
     let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"stop"},{"index":1,"message":{"role":"assistant","content":"b"},"finish_reason":"stop"}]}"##;
-    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+    assert_eq!(chat_ok_for(body).text, None);
 }
 
 #[test]
-fn chat_refuses_empty_text() {
+fn chat_empty_text_is_no_text() {
     let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}"##;
-    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+    assert_eq!(chat_ok_for(body).text, None);
 
     let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":"   "},"finish_reason":"stop"}]}"##;
-    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+    assert_eq!(chat_ok_for(body).text, None);
 }
 
 #[test]
@@ -771,27 +803,27 @@ fn chat_malformed_json_is_bad_response() {
 }
 
 #[test]
-fn chat_wrong_role_is_bad_response() {
+fn chat_wrong_role_has_no_text() {
     let body = r##"{"choices":[{"index":0,"message":{"role":"system","content":"x"},"finish_reason":"stop"}]}"##;
-    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+    assert_eq!(chat_ok_for(body).text, None);
 }
 
 #[test]
-fn chat_null_content_is_bad_response() {
+fn chat_null_content_has_no_text() {
     let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"stop"}]}"##;
-    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+    assert_eq!(chat_ok_for(body).text, None);
 }
 
 #[test]
-fn chat_absent_finish_reason_is_refused() {
+fn chat_absent_finish_reason_has_no_text() {
     let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":"x"}}]}"##;
-    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+    assert_eq!(chat_ok_for(body).text, None);
 }
 
 #[test]
-fn chat_null_finish_reason_is_refused() {
+fn chat_null_finish_reason_has_no_text() {
     let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":"x"},"finish_reason":null}]}"##;
-    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+    assert_eq!(chat_ok_for(body).text, None);
 }
 
 #[test]
@@ -823,16 +855,12 @@ fn chat_504_is_outcome_unknown() {
 }
 
 #[test]
-fn chat_reserved_key_in_extra_fields_is_error() {
+fn chat_reserved_key_in_extra_fields_panics() {
     for key in ["model", "messages", "stream", "max_tokens"] {
-        let mut extra = serde_json::Map::new();
+        let mut extra = chat_extra();
         extra.insert(key.into(), serde_json::json!("x"));
-        let port = serve_once(
-            http_json_response("200 OK", &ok_chat_body("x")),
-            Arc::new(AtomicUsize::new(0)),
-        );
-        let err = chat_client(port).chat(&[], 100, extra).unwrap_err();
-        assert_eq!(err.kind, ProviderErrorKind::BadResponse, "key={key}");
+        let call = std::panic::catch_unwind(|| chat_client(1).chat(&[], 100, extra));
+        assert!(call.is_err(), "key={key}");
     }
 }
 
@@ -864,7 +892,7 @@ fn chat_max_tokens_in_payload() {
             .unwrap();
     });
     let resp = chat_client(port).chat(&[], 200, chat_extra()).unwrap();
-    assert_eq!(resp.text, "OK");
+    assert_eq!(resp.text.as_deref(), Some("OK"));
     server.join().unwrap();
 }
 
