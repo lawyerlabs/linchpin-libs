@@ -691,8 +691,35 @@ fn chat_refusal_has_no_text() {
 
 #[test]
 fn chat_tool_calls_have_no_text() {
-    let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","function":{"name":"x","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"##;
-    assert_eq!(chat_ok_for(body).text, None);
+    // Text and "stop" are present, so only the tool fields can refuse it.
+    for field in [
+        r##""tool_calls":[{"id":"call_1"}]"##,
+        r##""function_call":{"name":"x"}"##,
+    ] {
+        let body = format!(
+            r##"{{"choices":[{{"index":0,"message":{{"role":"assistant","content":"x",{field}}},"finish_reason":"stop"}}]}}"##
+        );
+        assert_eq!(chat_ok_for(&body).text, None, "{field}");
+    }
+}
+
+#[test]
+fn chat_status_kinds() {
+    for (status, kind) in [
+        ("303 See Other", ProviderErrorKind::OutcomeUnknown),
+        ("402 Payment Required", ProviderErrorKind::Refused),
+        ("409 Conflict", ProviderErrorKind::OutcomeUnknown),
+        ("425 Too Early", ProviderErrorKind::OutcomeUnknown),
+        ("429 Too Many Requests", ProviderErrorKind::Refused),
+    ] {
+        assert_eq!(chat_err_for_status(status, ""), kind, "{status}");
+    }
+}
+
+#[test]
+fn chat_response_debug_leaves_out_the_answer() {
+    let shown = format!("{:?}", chat_ok_for(&ok_chat_body("private words")));
+    assert!(!shown.contains("private words"), "{shown}");
 }
 
 #[test]
@@ -761,8 +788,8 @@ fn chat_redirect_is_not_followed() {
     ).into_bytes();
     let port = serve_once(resp, Arc::new(AtomicUsize::new(0)));
     let err = chat_client(port).chat(&[], 100, chat_extra()).unwrap_err();
-    // 3xx is Refused per brief (provider refused to serve).
-    assert_eq!(err.kind, ProviderErrorKind::Refused);
+    // A redirect can point to the result of finished work.
+    assert_eq!(err.kind, ProviderErrorKind::OutcomeUnknown);
     assert_eq!(target_hits.load(Ordering::SeqCst), 0);
 }
 
@@ -922,6 +949,11 @@ fn chat_connection_reset_gives_outcome_unknown() {
 fn chat_steady_server_still_obeys_total_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let body = ok_chat_body("slow");
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
     let server = thread::spawn(move || {
         let (mut connection, _) = listener.accept().unwrap();
         connection
@@ -929,13 +961,11 @@ fn chat_steady_server_still_obeys_total_deadline() {
             .unwrap();
         let mut request = [0; 4096];
         let _ = connection.read(&mut request);
-        connection
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 99999\r\nConnection: close\r\n\r\n")
-            .unwrap();
-        // Send one byte every 50ms to stay under per-read timeout
-        // but exceed the total deadline.
-        for _ in 0..40 {
-            if connection.write_all(b"x").is_err() {
+        connection.write_all(head.as_bytes()).unwrap();
+        // A valid reply, in pieces that each arrive within the read timeout.
+        // Only the total deadline can stop it.
+        for piece in body.as_bytes().chunks(body.len().div_ceil(10)) {
+            if connection.write_all(piece).is_err() {
                 break;
             }
             thread::sleep(Duration::from_millis(50));

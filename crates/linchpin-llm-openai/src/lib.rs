@@ -28,7 +28,7 @@ use ureq::http::{HeaderValue, Uri};
 use ureq::tls::{RootCerts, TlsConfig};
 
 /// The reply to one non-streaming chat request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ChatResponse {
     /// The complete answer. `None` when the provider refused, called a tool,
     /// stopped early or gave no text. The call can still have a cost.
@@ -39,6 +39,18 @@ pub struct ChatResponse {
     pub model: Option<String>,
     /// The upstream provider that a router says it used.
     pub provider: Option<String>,
+}
+
+/// Leaves out the answer, which can hold confidential text.
+impl fmt::Debug for ChatResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatResponse")
+            .field("has_text", &self.text.is_some())
+            .field("usage", &self.usage)
+            .field("model", &self.model)
+            .field("provider", &self.provider)
+            .finish()
+    }
 }
 
 pub struct OpenAiClient {
@@ -253,7 +265,7 @@ impl OpenAiClient {
     /// | Kind | Was the request processed? |
     /// |---|---|
     /// | [`Unavailable`](ProviderErrorKind::Unavailable) | No. It was not sent. |
-    /// | [`Refused`](ProviderErrorKind::Refused) | The provider answered with a 3xx or 4xx status. |
+    /// | [`Refused`](ProviderErrorKind::Refused) | No. The provider rejected the request (400–405, 413, 415, 422 or 429). |
     /// | [`OutcomeUnknown`](ProviderErrorKind::OutcomeUnknown) | Possibly. It can have a cost. |
     /// | [`BadResponse`](ProviderErrorKind::BadResponse) | Probably. The reply is not a chat reply. |
     /// | [`TooLarge`](ProviderErrorKind::TooLarge) | Yes. The reply is over the byte limit. |
@@ -300,7 +312,7 @@ impl OpenAiClient {
         let reader = response.into_body().into_reader();
         let mut body = Vec::new();
         reader
-            .take(self.config.max_response_bytes as u64 + 1)
+            .take((self.config.max_response_bytes as u64).saturating_add(1))
             .read_to_end(&mut body)
             .map_err(|_| ProviderError::new(ProviderErrorKind::OutcomeUnknown))?;
         if body.len() > self.config.max_response_bytes {
@@ -594,10 +606,12 @@ fn map_ureq_error(err: ureq::Error) -> ProviderError {
     }
 }
 
-/// A gateway can fail or time out after the model answered.
+/// Only a status that rejects the request before the model runs is `Refused`.
+/// A redirect can point to finished work, and a gateway can fail or time out
+/// after the model answered.
 fn status_error(status: u16) -> ProviderError {
     ProviderError::new(match status {
-        300..=499 if status != 408 => ProviderErrorKind::Refused,
+        400..=405 | 413 | 415 | 422 | 429 => ProviderErrorKind::Refused,
         _ => ProviderErrorKind::OutcomeUnknown,
     })
 }
