@@ -23,8 +23,35 @@ use std::io::Read;
 use std::net::IpAddr;
 use std::ops::ControlFlow;
 use std::time::Instant;
+use ureq::Timeout as UreqTimeout;
 use ureq::http::{HeaderValue, Uri};
 use ureq::tls::{RootCerts, TlsConfig};
+
+/// The reply to one non-streaming chat request.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChatResponse {
+    /// The complete answer. `None` when the provider refused, called a tool,
+    /// stopped early or gave no text. The call can still have a cost.
+    pub text: Option<String>,
+    /// Token counts, when the provider reported consistent ones.
+    pub usage: Option<Usage>,
+    /// The model that the provider says answered.
+    pub model: Option<String>,
+    /// The upstream provider that a router says it used.
+    pub provider: Option<String>,
+}
+
+/// Leaves out the answer, which can hold confidential text.
+impl fmt::Debug for ChatResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatResponse")
+            .field("has_text", &self.text.is_some())
+            .field("usage", &self.usage)
+            .field("model", &self.model)
+            .field("provider", &self.provider)
+            .finish()
+    }
+}
 
 pub struct OpenAiClient {
     base_url: String,
@@ -228,6 +255,74 @@ impl OpenAiClient {
         }
     }
 
+    /// Send one non-streaming chat request.
+    ///
+    /// `extra_fields` go in the request body beside the fields set here. They
+    /// must not hold `model`, `messages`, `stream` or `max_tokens`.
+    ///
+    /// # Errors
+    ///
+    /// | Kind | Was the request processed? |
+    /// |---|---|
+    /// | [`Unavailable`](ProviderErrorKind::Unavailable) | No. It was not sent. |
+    /// | [`Refused`](ProviderErrorKind::Refused) | No, by the meaning of the status (400–405, 413, 415, 422 or 429). This is not a promise of no charge. |
+    /// | [`OutcomeUnknown`](ProviderErrorKind::OutcomeUnknown) | Possibly. It can have a cost. |
+    /// | [`BadResponse`](ProviderErrorKind::BadResponse) | Probably. The reply is not a chat reply. |
+    /// | [`TooLarge`](ProviderErrorKind::TooLarge) | Yes. The reply is over the byte limit. |
+    ///
+    /// # Panics
+    ///
+    /// Panics if `extra_fields` holds a field that this call sets.
+    pub fn chat(
+        &self,
+        messages: &[Message],
+        max_tokens: u32,
+        extra_fields: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<ChatResponse, ProviderError> {
+        let mut payload = payload(&self.model, messages, false);
+        payload["max_tokens"] = serde_json::json!(max_tokens);
+        for (key, value) in extra_fields {
+            assert!(
+                payload.get(&key).is_none(),
+                "the client sets the field {key}"
+            );
+            payload[key] = value;
+        }
+
+        let url = format!("{}/v1/chat/completions", self.base_url);
+        let mut request = self.agent.post(&url);
+        if let Some(authorization) = &self.authorization {
+            request = request.header("Authorization", authorization.clone());
+        }
+
+        let response = request.send_json(payload).map_err(|err| match err {
+            ureq::Error::StatusCode(status) => status_error(status),
+            err => ProviderError::new(if never_sent(&err) {
+                ProviderErrorKind::Unavailable
+            } else {
+                ProviderErrorKind::OutcomeUnknown
+            }),
+        })?;
+        // With max_redirects(0), a 3xx is not an error for ureq.
+        if !response.status().is_success() {
+            return Err(status_error(response.status().as_u16()));
+        }
+
+        // Read entire body with a strict size cap.
+        let reader = response.into_body().into_reader();
+        let mut body = Vec::new();
+        reader
+            .take((self.config.max_response_bytes as u64).saturating_add(1))
+            .read_to_end(&mut body)
+            .map_err(|_| ProviderError::new(ProviderErrorKind::OutcomeUnknown))?;
+        if body.len() > self.config.max_response_bytes {
+            return Err(ProviderError::new(ProviderErrorKind::TooLarge));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| bad_response())?;
+
+        read_chat(&value)
+    }
+
     pub fn complete(
         &self,
         messages: &[Message],
@@ -253,7 +348,7 @@ impl OpenAiClient {
         include_usage: bool,
     ) -> Result<Completion, ProviderError> {
         let started = Instant::now();
-        let mut payload = payload(&self.model, messages);
+        let mut payload = payload(&self.model, messages, true);
         if include_usage {
             payload["stream_options"] = serde_json::json!({"include_usage": true});
         }
@@ -321,6 +416,70 @@ impl OpenAiClient {
     }
 }
 
+/// Read the envelope. A reply with no usable answer keeps its usage.
+fn read_chat(value: &serde_json::Value) -> Result<ChatResponse, ProviderError> {
+    if !value["error"].is_null() {
+        return Err(bad_response());
+    }
+    let choices = value["choices"].as_array().ok_or_else(bad_response)?;
+    let text = match choices.as_slice() {
+        [choice] => answer(choice).map(str::to_owned),
+        _ => None,
+    };
+    let name = |field: &str| value[field].as_str().map(str::to_owned);
+    Ok(ChatResponse {
+        text,
+        usage: parse_usage(&value["usage"]).ok(),
+        model: name("model"),
+        provider: name("provider"),
+    })
+}
+
+/// The text of a choice that the model finished itself.
+fn answer(choice: &serde_json::Value) -> Option<&str> {
+    let message = &choice["message"];
+    // Some servers send null, "" or [] for a field that is not used.
+    let unused = |field: &str| match &message[field] {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(text) => text.is_empty(),
+        serde_json::Value::Array(items) => items.is_empty(),
+        _ => false,
+    };
+    let complete = choice["finish_reason"] == "stop"
+        && (message["role"].is_null() || message["role"] == "assistant")
+        && ["tool_calls", "function_call", "refusal"]
+            .into_iter()
+            .all(unused);
+    message["content"]
+        .as_str()
+        .filter(|text| complete && !text.trim().is_empty())
+}
+
+fn parse_usage(report: &serde_json::Value) -> Result<Usage, ProviderError> {
+    let input_tokens = report
+        .get("prompt_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(bad_response)?;
+    let output_tokens = report
+        .get("completion_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(bad_response)?;
+    let total_tokens = match report.get("total_tokens") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(bad_response)?),
+    };
+    if input_tokens.checked_add(output_tokens).is_none()
+        || total_tokens.is_some_and(|total| input_tokens.checked_add(output_tokens) != Some(total))
+    {
+        return Err(bad_response());
+    }
+    Ok(Usage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+    })
+}
+
 /// Process one complete line; returns `Ok(true)` only on `[DONE]`.
 fn handle_line(
     line: &[u8],
@@ -356,29 +515,7 @@ fn handle_line(
         if usage.is_some() || (!*finished && !finishes_now) {
             return Err(bad_response());
         }
-        let input_tokens = report
-            .get("prompt_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(bad_response)?;
-        let output_tokens = report
-            .get("completion_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(bad_response)?;
-        let total_tokens = match report.get("total_tokens") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(value) => Some(value.as_u64().ok_or_else(bad_response)?),
-        };
-        if input_tokens.checked_add(output_tokens).is_none()
-            || total_tokens
-                .is_some_and(|total| input_tokens.checked_add(output_tokens) != Some(total))
-        {
-            return Err(bad_response());
-        }
-        *usage = Some(Usage {
-            input_tokens,
-            output_tokens,
-            total_tokens,
-        });
+        *usage = Some(parse_usage(report)?);
     }
     let choices = value
         .get("choices")
@@ -469,13 +606,32 @@ fn map_ureq_error(err: ureq::Error) -> ProviderError {
     }
 }
 
+/// Only a status that rejects the request before the model runs is `Refused`.
+/// A redirect can point to finished work, and a gateway can fail or time out
+/// after the model answered.
+fn status_error(status: u16) -> ProviderError {
+    ProviderError::new(match status {
+        400..=405 | 413 | 415 | 422 | 429 => ProviderErrorKind::Refused,
+        _ => ProviderErrorKind::OutcomeUnknown,
+    })
+}
+
+/// True only for a failure that occurs before a connection exists.
+fn never_sent(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::HostNotFound | ureq::Error::Timeout(UreqTimeout::Connect) => true,
+        ureq::Error::Io(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tls_tests;
 
-fn payload(model: &str, messages: &[Message]) -> serde_json::Value {
+fn payload(model: &str, messages: &[Message], stream: bool) -> serde_json::Value {
     serde_json::json!({
         "model": model,
-        "stream": true,
+        "stream": stream,
         "messages": messages.iter().map(|m| match m {
             Message::System(t) => serde_json::json!({"role": "system", "content": t}),
             Message::Assistant(t) => serde_json::json!({"role": "assistant", "content": t}),
@@ -494,6 +650,7 @@ fn prior_reply_keeps_its_role_when_serialized() {
             Message::Assistant("reply".into()),
             Message::User("next".into()),
         ],
+        true,
     );
     assert_eq!(
         request["messages"],
