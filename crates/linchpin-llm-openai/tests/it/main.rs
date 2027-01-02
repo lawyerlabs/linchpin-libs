@@ -54,6 +54,21 @@ fn http_response(status: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+fn http_json_response(status: &str, body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .into_bytes()
+}
+
+fn ok_chat_body(text: &str) -> String {
+    format!(
+        r#"{{"choices":[{{"index":0,"message":{{"role":"assistant","content":"{text}"}},"finish_reason":"stop"}}]}}"#
+    )
+}
+
 fn sse_body() -> String {
     "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n\
      data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n\
@@ -69,6 +84,27 @@ fn client(port: u16) -> LocalAiClient {
         ClientConfig::default(),
     )
     .unwrap()
+}
+
+fn chat_client(port: u16) -> LocalAiClient {
+    LocalAiClient::new(
+        &format!("http://127.0.0.1:{port}"),
+        "test-model",
+        ClientConfig::default(),
+    )
+    .unwrap()
+}
+
+fn chat_extra() -> serde_json::Map<String, serde_json::Value> {
+    serde_json::Map::new()
+}
+
+fn chat_err_for(body: &str) -> ProviderErrorKind {
+    let port = serve_once(
+        http_json_response("200 OK", body),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    chat_client(port).chat(&[], chat_extra()).unwrap_err().kind
 }
 
 #[test]
@@ -504,4 +540,230 @@ fn steady_stream_still_obeys_total_deadline() {
         ProviderErrorKind::Timeout
     );
     server.join().unwrap();
+}
+
+// ---- Non-streaming chat tests ----
+
+#[test]
+fn chat_happy_path() {
+    let body = ok_chat_body("Hello!");
+    let port = serve_once(
+        http_json_response("200 OK", &body),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let resp = chat_client(port)
+        .chat(&[ChatMessage::User("hi".into())], chat_extra())
+        .unwrap();
+    assert_eq!(resp.text, "Hello!");
+    assert_eq!(resp.usage, None);
+    assert_eq!(resp.model, None);
+    assert_eq!(resp.provider, None);
+}
+
+#[test]
+fn chat_returns_usage_model_and_provider() {
+    let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":"Sure"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13},"model":"gpt-4","provider":"OpenAI"}"##;
+    let port = serve_once(
+        http_json_response("200 OK", body),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let resp = chat_client(port).chat(&[], chat_extra()).unwrap();
+    assert_eq!(resp.text, "Sure");
+    let u = resp.usage.unwrap();
+    assert_eq!(
+        (u.input_tokens, u.output_tokens, u.total_tokens),
+        (10, 3, Some(13))
+    );
+    assert_eq!(resp.model.as_deref(), Some("gpt-4"));
+    assert_eq!(resp.provider.as_deref(), Some("OpenAI"));
+}
+
+#[test]
+fn chat_extra_fields_appear_on_the_wire() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let (connection, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(connection);
+        let mut len = 0;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = value.trim().parse().unwrap();
+            }
+        }
+        let mut body_bytes = vec![0; len];
+        reader.read_exact(&mut body_bytes).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["provider"], serde_json::json!("openrouter"));
+        assert_eq!(body["extra_int"], 42);
+        assert_eq!(body["stream"], false);
+        assert_eq!(body["model"], "test-model");
+        reader
+            .get_mut()
+            .write_all(&http_json_response("200 OK", &ok_chat_body("OK")))
+            .unwrap();
+    });
+    let mut extra = serde_json::Map::new();
+    extra.insert("provider".into(), serde_json::json!("openrouter"));
+    extra.insert("extra_int".into(), serde_json::json!(42));
+    extra.insert("stream".into(), serde_json::json!(true));
+    extra.insert("model".into(), serde_json::json!("evil"));
+    let resp = chat_client(port).chat(&[], extra).unwrap();
+    assert_eq!(resp.text, "OK");
+    server.join().unwrap();
+}
+
+#[test]
+fn chat_refuses_finish_reason_other_than_stop() {
+    for reason in ["length", "content_filter", "tool_calls"] {
+        let body = format!(
+            r##"{{"choices":[{{"index":0,"message":{{"role":"assistant","content":"x"}},"finish_reason":"{reason}"}}]}}"##
+        );
+        assert_eq!(
+            chat_err_for(&body),
+            ProviderErrorKind::BadResponse,
+            "reason={reason}"
+        );
+    }
+}
+
+#[test]
+fn chat_refuses_embedded_error() {
+    let body = r##"{"error":{"message":"rate limited"},"choices":[]}"##;
+    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+}
+
+#[test]
+fn chat_refuses_refusal() {
+    let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":"I cannot answer","refusal":"blocked"},"finish_reason":"stop"}]}"##;
+    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+}
+
+#[test]
+fn chat_refuses_tool_calls() {
+    let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","function":{"name":"x","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"##;
+    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+}
+
+#[test]
+fn chat_refuses_zero_or_multiple_choices() {
+    let body = r##"{"choices":[],"model":"x"}"##;
+    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+
+    let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"stop"},{"index":1,"message":{"role":"assistant","content":"b"},"finish_reason":"stop"}]}"##;
+    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+}
+
+#[test]
+fn chat_refuses_empty_text() {
+    let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}"##;
+    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+
+    let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":"   "},"finish_reason":"stop"}]}"##;
+    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+}
+
+#[test]
+fn chat_oversized_body_is_too_large() {
+    let big = "x".repeat(4096);
+    let body = format!(
+        r##"{{"choices":[{{"index":0,"message":{{"role":"assistant","content":"{big}"}},"finish_reason":"stop"}}]}}"##
+    );
+    let port = serve_once(
+        http_json_response("200 OK", &body),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let config = ClientConfig {
+        max_response_bytes: 1024,
+        ..Default::default()
+    };
+    let c = LocalAiClient::new(&format!("http://127.0.0.1:{port}"), "m", config).unwrap();
+    let err = c.chat(&[], chat_extra()).unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::TooLarge);
+}
+
+#[test]
+fn chat_non_200_is_refused() {
+    let port = serve_once(
+        http_json_response("400 Bad Request", r##"{"error":{"message":"bad"}}"##),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let err = chat_client(port).chat(&[], chat_extra()).unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Refused);
+
+    let port = serve_once(
+        http_json_response("401 Unauthorized", ""),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let err = chat_client(port).chat(&[], chat_extra()).unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Refused);
+}
+
+#[test]
+fn chat_redirect_is_not_followed() {
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_port = serve_once(
+        http_json_response("200 OK", &ok_chat_body("should not reach")),
+        target_hits.clone(),
+    );
+    let resp = format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/v1/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ).into_bytes();
+    let port = serve_once(resp, Arc::new(AtomicUsize::new(0)));
+    let err = chat_client(port).chat(&[], chat_extra()).unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Unavailable);
+    assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn chat_stalled_request_times_out() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut connection, _) = listener.accept().unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = [0; 4096];
+        let _ = connection.read(&mut request);
+        connection
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        thread::sleep(Duration::from_millis(300));
+    });
+    let config = ClientConfig {
+        read_timeout: Duration::from_millis(50),
+        ..Default::default()
+    };
+    let client = LocalAiClient::new(&format!("http://{address}"), "m", config).unwrap();
+    let err = client.chat(&[], chat_extra()).unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::OutcomeUnknown);
+    server.join().unwrap();
+}
+
+#[test]
+fn chat_empty_body_is_bad_response() {
+    assert_eq!(chat_err_for(""), ProviderErrorKind::BadResponse);
+}
+
+#[test]
+fn chat_malformed_json_is_bad_response() {
+    assert_eq!(chat_err_for("not json"), ProviderErrorKind::BadResponse);
+}
+
+#[test]
+fn chat_wrong_role_is_bad_response() {
+    let body = r##"{"choices":[{"index":0,"message":{"role":"system","content":"x"},"finish_reason":"stop"}]}"##;
+    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+}
+
+#[test]
+fn chat_null_content_is_bad_response() {
+    let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"stop"}]}"##;
+    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
 }
