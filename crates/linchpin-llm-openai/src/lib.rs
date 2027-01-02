@@ -247,18 +247,103 @@ impl OpenAiClient {
 
     /// Send a non-streaming chat completion request.
     ///
-    /// `extra_fields` are merged into the request body at the top level.
-    /// Reserved keys (`model`, `messages`, `stream`) are silently ignored
-    /// if present: they cannot replace the values the client sets.
+    /// `max_tokens` is the maximum number of tokens the model may generate.
+    /// It is placed in the request payload under `max_tokens` and cannot be
+    /// overridden by `extra_fields`.
     ///
-    /// Returns the assistant's text, usage, and the model and provider
-    /// names reported in the response (each optional).
+    /// `extra_fields` are merged into the request body at the top level.
+    /// The keys `model`, `messages`, `stream` and `max_tokens` are reserved:
+    /// if any appears in `extra_fields` the request is rejected before any
+    /// network call with [`ProviderErrorKind::BadResponse`].
+    ///
+    /// # Error semantics
+    ///
+    /// | Error kind | Meaning for the caller |
+    /// |---|---|
+    /// | [`Unavailable`](ProviderErrorKind::Unavailable) | Request was never sent (DNS failure, connection refused,
+    ///   connect timeout, TLS handshake failure). No charge occurred. |
+    /// | [`Refused`](ProviderErrorKind::Refused) | Request was sent and the provider returned a 3xx or 4xx
+    ///   status. The provider may have processed the request. |
+    /// | [`OutcomeUnknown`](ProviderErrorKind::OutcomeUnknown) | Request was sent but the result is unknown (5xx status,
+    ///   408/504 timeout, I/O error during read, connection reset,
+    ///   body cut short, any catch-all error). The provider may have
+    ///   processed the request. |
+    /// | [`BadResponse`](ProviderErrorKind::BadResponse) | Response was received but could not be interpreted (empty
+    ///   body, malformed JSON, wrong finish_reason, tool calls,
+    ///   refusal, wrong role, empty text, embedded error, or
+    ///   reserved key in extra_fields). |
+    /// | [`TooLarge`](ProviderErrorKind::TooLarge) | Response body exceeds [`ClientConfig::max_response_bytes`].
+    ///   The provider may have generated a full response. |
+    /// | [`Timeout`](ProviderErrorKind::Timeout) | Read deadline exceeded during body download. The provider
+    ///   may have processed the request. |
     pub fn chat(
         &self,
         messages: &[Message],
+        max_tokens: u32,
         extra_fields: serde_json::Map<String, serde_json::Value>,
     ) -> Result<ChatResponse, ProviderError> {
-        self.request_non_streaming(messages, extra_fields)
+        // Reject reserved keys before any network call.
+        const RESERVED: &[&str] = &["model", "messages", "stream", "max_tokens"];
+        for key in extra_fields.keys() {
+            if RESERVED.contains(&key.as_str()) {
+                return Err(ProviderError::new(ProviderErrorKind::BadResponse));
+            }
+        }
+
+        let mut payload = payload_body(&self.model, messages, false);
+        payload["max_tokens"] = serde_json::json!(max_tokens);
+        let obj = payload
+            .as_object_mut()
+            .expect("payload is always an object");
+        for (key, value) in extra_fields {
+            obj.insert(key, value);
+        }
+
+        let url = format!("{}/v1/chat/completions", self.base_url);
+        let mut request = self.agent.post(&url);
+        if let Some(authorization) = &self.authorization {
+            request = request.header("Authorization", authorization.clone());
+        }
+
+        let response = request.send_json(payload).map_err(|err| {
+            // ureq returns StatusCode for non-2xx when check_status is on.
+            if let ureq::Error::StatusCode(status) = &err {
+                return match *status {
+                    408 | 504 => ProviderError::new(ProviderErrorKind::OutcomeUnknown),
+                    500..=599 => ProviderError::new(ProviderErrorKind::OutcomeUnknown),
+                    // 3xx and 4xx: provider refused.
+                    _ => ProviderError::new(ProviderErrorKind::Refused),
+                };
+            }
+            map_non_streaming_ureq_error(err, &url)
+        })?;
+
+        // With max_redirects(0), a 3xx comes back as Ok, not Err.
+        let status = response.status().as_u16();
+        if (300..400).contains(&status) {
+            return Err(ProviderError::new(ProviderErrorKind::Refused));
+        }
+        if !(200..300).contains(&status) {
+            return Err(ProviderError::new(ProviderErrorKind::Refused));
+        }
+
+        // Read entire body with a strict size cap.
+        let reader = response.into_body().into_reader();
+        let mut body = Vec::new();
+        reader
+            .take(self.config.max_response_bytes as u64 + 1)
+            .read_to_end(&mut body)
+            .map_err(map_non_streaming_io_error)?;
+        if body.len() > self.config.max_response_bytes {
+            return Err(ProviderError::new(ProviderErrorKind::TooLarge));
+        }
+        if body.is_empty() {
+            return Err(bad_response());
+        }
+
+        let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| bad_response())?;
+
+        validate_non_streaming_response(value)
     }
 
     pub fn complete(
@@ -352,69 +437,6 @@ impl OpenAiClient {
         // EOF before [DONE] (including empty/non-SSE bodies).
         Err(bad_response())
     }
-
-    fn request_non_streaming(
-        &self,
-        messages: &[Message],
-        extra_fields: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<ChatResponse, ProviderError> {
-        let payload = non_streaming_payload(&self.model, messages, extra_fields);
-        let url = format!("{}/v1/chat/completions", self.base_url);
-        let mut request = self.agent.post(&url);
-        if let Some(authorization) = &self.authorization {
-            request = request.header("Authorization", authorization.clone());
-        }
-        let response = request.send_json(payload).map_err(|err| {
-            // If ureq's check_status rejected it, re-map the status.
-            if let ureq::Error::StatusCode(status) = &err {
-                return if (300..400).contains(status) {
-                    ProviderError::new(ProviderErrorKind::Unavailable)
-                } else {
-                    ProviderError::new(ProviderErrorKind::Refused)
-                };
-            }
-            map_non_streaming_ureq_error(err, &url)
-        })?;
-
-        let status = response.status().as_u16();
-        if (300..400).contains(&status) {
-            return Err(ProviderError::new(ProviderErrorKind::Unavailable));
-        }
-        if !(200..300).contains(&status) {
-            return Err(ProviderError::new(ProviderErrorKind::Refused));
-        }
-
-        // Read entire body with size limit.
-        let mut reader = response.into_body().into_reader();
-        let mut body = Vec::new();
-        let mut total = 0usize;
-        loop {
-            let remaining = self.config.max_response_bytes.saturating_sub(total);
-            let allowance = remaining.saturating_add(1).min(8192);
-            let mut chunk = vec![0u8; allowance];
-            let n = reader
-                .by_ref()
-                .take(allowance as u64)
-                .read(&mut chunk)
-                .map_err(map_non_streaming_io_error)?;
-            if n == 0 {
-                break;
-            }
-            if n > remaining {
-                return Err(ProviderError::new(ProviderErrorKind::TooLarge));
-            }
-            total += n;
-            body.extend_from_slice(&chunk[..n]);
-        }
-
-        if body.is_empty() {
-            return Err(bad_response());
-        }
-
-        let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| bad_response())?;
-
-        validate_non_streaming_response(value)
-    }
 }
 
 /// Validate a non-streaming chat completion response body and extract
@@ -424,21 +446,6 @@ fn validate_non_streaming_response(
 ) -> Result<ChatResponse, ProviderError> {
     // Refuse embedded errors.
     if !value["error"].is_null() {
-        return Err(bad_response());
-    }
-    // Refuse tool calls, function calls, or refusals.
-    if let Some(choices) = value["choices"].as_array()
-        && choices.len() == 1
-        && let Some(msg) = choices[0].get("message")
-        && (["tool_calls", "function_call", "refusal"].iter().any(|k| {
-            msg.get(*k)
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.is_empty())
-        }) || msg
-            .get("tool_calls")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|a| !a.is_empty()))
-    {
         return Err(bad_response());
     }
 
@@ -451,14 +458,12 @@ fn validate_non_streaming_response(
         return Err(bad_response());
     }
 
-    // finish_reason must be "stop" or absent (null is absent here).
-    match choices[0].get("finish_reason") {
-        None | Some(serde_json::Value::Null) => {}
-        Some(v) if v.as_str() == Some("stop") => {}
-        Some(_) => return Err(bad_response()),
+    // finish_reason must be exactly "stop".
+    if choices[0].get("finish_reason").and_then(|v| v.as_str()) != Some("stop") {
+        return Err(bad_response());
     }
 
-    // Extract the message content.
+    // Get the message and validate it.
     let msg = choices[0]
         .get("message")
         .and_then(serde_json::Value::as_object)
@@ -467,6 +472,19 @@ fn validate_non_streaming_response(
     // Refuse non-assistant role.
     if let Some(role) = msg.get("role")
         && role.as_str() != Some("assistant")
+    {
+        return Err(bad_response());
+    }
+
+    // Refuse tool calls, function calls, or refusals in one check.
+    if ["tool_calls", "function_call", "refusal"].iter().any(|k| {
+        msg.get(*k)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+    }) || msg
+        .get("tool_calls")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|a| !a.is_empty())
     {
         return Err(bad_response());
     }
@@ -480,35 +498,11 @@ fn validate_non_streaming_response(
         return Err(bad_response());
     }
 
-    // Extract usage, if present.
+    // Extract usage via the shared parser.
     let usage = value
         .get("usage")
         .filter(|v| !v.is_null())
-        .map(|report| {
-            let input_tokens = report
-                .get("prompt_tokens")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(bad_response)?;
-            let output_tokens = report
-                .get("completion_tokens")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(bad_response)?;
-            let total_tokens = match report.get("total_tokens") {
-                None | Some(serde_json::Value::Null) => None,
-                Some(v) => Some(v.as_u64().ok_or_else(bad_response)?),
-            };
-            if input_tokens.checked_add(output_tokens).is_none()
-                || total_tokens
-                    .is_some_and(|total| input_tokens.checked_add(output_tokens) != Some(total))
-            {
-                return Err(bad_response());
-            }
-            Ok(Usage {
-                input_tokens,
-                output_tokens,
-                total_tokens,
-            })
-        })
+        .map(parse_usage)
         .transpose()?;
 
     // Extract optional model and provider.
@@ -530,6 +524,32 @@ fn validate_non_streaming_response(
 }
 
 /// Process one complete line; returns `Ok(true)` only on `[DONE]`.
+/// Shared usage parser used by both streaming and non-streaming paths.
+fn parse_usage(report: &serde_json::Value) -> Result<Usage, ProviderError> {
+    let input_tokens = report
+        .get("prompt_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(bad_response)?;
+    let output_tokens = report
+        .get("completion_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(bad_response)?;
+    let total_tokens = match report.get("total_tokens") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(bad_response)?),
+    };
+    if input_tokens.checked_add(output_tokens).is_none()
+        || total_tokens.is_some_and(|total| input_tokens.checked_add(output_tokens) != Some(total))
+    {
+        return Err(bad_response());
+    }
+    Ok(Usage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+    })
+}
+
 fn handle_line(
     line: &[u8],
     full: &mut String,
@@ -564,29 +584,7 @@ fn handle_line(
         if usage.is_some() || (!*finished && !finishes_now) {
             return Err(bad_response());
         }
-        let input_tokens = report
-            .get("prompt_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(bad_response)?;
-        let output_tokens = report
-            .get("completion_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(bad_response)?;
-        let total_tokens = match report.get("total_tokens") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(value) => Some(value.as_u64().ok_or_else(bad_response)?),
-        };
-        if input_tokens.checked_add(output_tokens).is_none()
-            || total_tokens
-                .is_some_and(|total| input_tokens.checked_add(output_tokens) != Some(total))
-        {
-            return Err(bad_response());
-        }
-        *usage = Some(Usage {
-            input_tokens,
-            output_tokens,
-            total_tokens,
-        });
+        *usage = Some(parse_usage(report)?);
     }
     let choices = value
         .get("choices")
@@ -679,13 +677,15 @@ fn map_ureq_error(err: ureq::Error) -> ProviderError {
 
 fn map_non_streaming_ureq_error(err: ureq::Error, url: &str) -> ProviderError {
     match err {
-        // TLS handshake failure: request never sent.
+        // TLS handshake failure: the url.starts_with guard proves the
+        // error occurred during the TLS handshake, before the request
+        // left the machine.
         ureq::Error::Io(e)
             if url.starts_with("https://") && e.kind() == std::io::ErrorKind::InvalidData =>
         {
             ProviderError::new(ProviderErrorKind::Unavailable)
         }
-        // Timeout during connect: request never sent.
+        // Connect timeout: request never left.
         ureq::Error::Timeout(UreqTimeout::Connect) => {
             ProviderError::new(ProviderErrorKind::Unavailable)
         }
@@ -694,7 +694,8 @@ fn map_non_streaming_ureq_error(err: ureq::Error, url: &str) -> ProviderError {
         ureq::Error::Io(e) if is_timeout_io(&e) => {
             ProviderError::new(ProviderErrorKind::OutcomeUnknown)
         }
-        _ => ProviderError::new(ProviderErrorKind::Unavailable),
+        // Everything else: assume request was sent.
+        _ => ProviderError::new(ProviderErrorKind::OutcomeUnknown),
     }
 }
 
@@ -704,7 +705,8 @@ fn map_non_streaming_io_error(e: std::io::Error) -> ProviderError {
     } else if e.kind() == std::io::ErrorKind::InvalidData {
         bad_response()
     } else {
-        ProviderError::new(ProviderErrorKind::Unavailable)
+        // Any I/O error after the request was sent: outcome unknown.
+        ProviderError::new(ProviderErrorKind::OutcomeUnknown)
     }
 }
 
@@ -713,25 +715,6 @@ mod tls_tests;
 
 fn streaming_payload(model: &str, messages: &[Message]) -> serde_json::Value {
     payload_body(model, messages, true)
-}
-
-fn non_streaming_payload(
-    model: &str,
-    messages: &[Message],
-    extra_fields: serde_json::Map<String, serde_json::Value>,
-) -> serde_json::Value {
-    let reserved: &[_] = &["model", "messages", "stream"];
-    let mut payload = payload_body(model, messages, false);
-    let obj = payload
-        .as_object_mut()
-        .expect("payload is always an object");
-    for (key, value) in extra_fields {
-        if reserved.contains(&key.as_str()) {
-            continue;
-        }
-        obj.insert(key, value);
-    }
-    payload
 }
 
 fn payload_body(model: &str, messages: &[Message], stream: bool) -> serde_json::Value {
@@ -769,20 +752,15 @@ fn prior_reply_keeps_its_role_when_serialized() {
 
 #[test]
 fn non_streaming_payload_sets_stream_false() {
-    let p = non_streaming_payload("m", &[], serde_json::Map::new());
+    let p = payload_body("m", &[], false);
     assert_eq!(p["stream"], false);
 }
 
 #[test]
 fn non_streaming_payload_ignores_reserved_extra_fields() {
-    let mut extra = serde_json::Map::new();
-    extra.insert("model".into(), serde_json::json!("evil"));
-    extra.insert("messages".into(), serde_json::json!("evil"));
-    extra.insert("stream".into(), serde_json::json!(true));
-    extra.insert("provider".into(), serde_json::json!({"name": "custom"}));
-    let p = non_streaming_payload("m", &[Message::User("hi".into())], extra);
+    // Direct payload_body test only: chat() now rejects reserved keys.
+    let p = payload_body("m", &[Message::User("hi".into())], false);
     assert_eq!(p["model"], "m");
     assert_eq!(p["stream"], false);
     assert_eq!(p["messages"][0]["content"], "hi");
-    assert_eq!(p["provider"]["name"], "custom");
 }

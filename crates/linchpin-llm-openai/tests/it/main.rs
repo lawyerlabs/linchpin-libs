@@ -104,7 +104,21 @@ fn chat_err_for(body: &str) -> ProviderErrorKind {
         http_json_response("200 OK", body),
         Arc::new(AtomicUsize::new(0)),
     );
-    chat_client(port).chat(&[], chat_extra()).unwrap_err().kind
+    chat_client(port)
+        .chat(&[], 100, chat_extra())
+        .unwrap_err()
+        .kind
+}
+
+fn chat_err_for_status(status: &str, body: &str) -> ProviderErrorKind {
+    let port = serve_once(
+        http_json_response(status, body),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    chat_client(port)
+        .chat(&[], 100, chat_extra())
+        .unwrap_err()
+        .kind
 }
 
 #[test]
@@ -552,7 +566,7 @@ fn chat_happy_path() {
         Arc::new(AtomicUsize::new(0)),
     );
     let resp = chat_client(port)
-        .chat(&[ChatMessage::User("hi".into())], chat_extra())
+        .chat(&[ChatMessage::User("hi".into())], 100, chat_extra())
         .unwrap();
     assert_eq!(resp.text, "Hello!");
     assert_eq!(resp.usage, None);
@@ -567,7 +581,7 @@ fn chat_returns_usage_model_and_provider() {
         http_json_response("200 OK", body),
         Arc::new(AtomicUsize::new(0)),
     );
-    let resp = chat_client(port).chat(&[], chat_extra()).unwrap();
+    let resp = chat_client(port).chat(&[], 100, chat_extra()).unwrap();
     assert_eq!(resp.text, "Sure");
     let u = resp.usage.unwrap();
     assert_eq!(
@@ -611,9 +625,8 @@ fn chat_extra_fields_appear_on_the_wire() {
     let mut extra = serde_json::Map::new();
     extra.insert("provider".into(), serde_json::json!("openrouter"));
     extra.insert("extra_int".into(), serde_json::json!(42));
-    extra.insert("stream".into(), serde_json::json!(true));
-    extra.insert("model".into(), serde_json::json!("evil"));
-    let resp = chat_client(port).chat(&[], extra).unwrap();
+    // No reserved keys: model, messages, stream, max_tokens cause errors.
+    let resp = chat_client(port).chat(&[], 200, extra).unwrap();
     assert_eq!(resp.text, "OK");
     server.join().unwrap();
 }
@@ -683,7 +696,7 @@ fn chat_oversized_body_is_too_large() {
         ..Default::default()
     };
     let c = LocalAiClient::new(&format!("http://127.0.0.1:{port}"), "m", config).unwrap();
-    let err = c.chat(&[], chat_extra()).unwrap_err();
+    let err = c.chat(&[], 100, chat_extra()).unwrap_err();
     assert_eq!(err.kind, ProviderErrorKind::TooLarge);
 }
 
@@ -693,14 +706,14 @@ fn chat_non_200_is_refused() {
         http_json_response("400 Bad Request", r##"{"error":{"message":"bad"}}"##),
         Arc::new(AtomicUsize::new(0)),
     );
-    let err = chat_client(port).chat(&[], chat_extra()).unwrap_err();
+    let err = chat_client(port).chat(&[], 100, chat_extra()).unwrap_err();
     assert_eq!(err.kind, ProviderErrorKind::Refused);
 
     let port = serve_once(
         http_json_response("401 Unauthorized", ""),
         Arc::new(AtomicUsize::new(0)),
     );
-    let err = chat_client(port).chat(&[], chat_extra()).unwrap_err();
+    let err = chat_client(port).chat(&[], 100, chat_extra()).unwrap_err();
     assert_eq!(err.kind, ProviderErrorKind::Refused);
 }
 
@@ -715,8 +728,9 @@ fn chat_redirect_is_not_followed() {
         "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/v1/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     ).into_bytes();
     let port = serve_once(resp, Arc::new(AtomicUsize::new(0)));
-    let err = chat_client(port).chat(&[], chat_extra()).unwrap_err();
-    assert_eq!(err.kind, ProviderErrorKind::Unavailable);
+    let err = chat_client(port).chat(&[], 100, chat_extra()).unwrap_err();
+    // 3xx is Refused per brief (provider refused to serve).
+    assert_eq!(err.kind, ProviderErrorKind::Refused);
     assert_eq!(target_hits.load(Ordering::SeqCst), 0);
 }
 
@@ -741,7 +755,7 @@ fn chat_stalled_request_times_out() {
         ..Default::default()
     };
     let client = LocalAiClient::new(&format!("http://{address}"), "m", config).unwrap();
-    let err = client.chat(&[], chat_extra()).unwrap_err();
+    let err = client.chat(&[], 100, chat_extra()).unwrap_err();
     assert_eq!(err.kind, ProviderErrorKind::OutcomeUnknown);
     server.join().unwrap();
 }
@@ -766,4 +780,145 @@ fn chat_wrong_role_is_bad_response() {
 fn chat_null_content_is_bad_response() {
     let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"stop"}]}"##;
     assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+}
+
+#[test]
+fn chat_absent_finish_reason_is_refused() {
+    let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":"x"}}]}"##;
+    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+}
+
+#[test]
+fn chat_null_finish_reason_is_refused() {
+    let body = r##"{"choices":[{"index":0,"message":{"role":"assistant","content":"x"},"finish_reason":null}]}"##;
+    assert_eq!(chat_err_for(body), ProviderErrorKind::BadResponse);
+}
+
+#[test]
+fn chat_5xx_is_outcome_unknown() {
+    assert_eq!(
+        chat_err_for_status("503 Service Unavailable", ""),
+        ProviderErrorKind::OutcomeUnknown
+    );
+    assert_eq!(
+        chat_err_for_status("500 Internal Server Error", ""),
+        ProviderErrorKind::OutcomeUnknown
+    );
+}
+
+#[test]
+fn chat_408_is_outcome_unknown() {
+    assert_eq!(
+        chat_err_for_status("408 Request Timeout", ""),
+        ProviderErrorKind::OutcomeUnknown
+    );
+}
+
+#[test]
+fn chat_504_is_outcome_unknown() {
+    assert_eq!(
+        chat_err_for_status("504 Gateway Timeout", ""),
+        ProviderErrorKind::OutcomeUnknown
+    );
+}
+
+#[test]
+fn chat_reserved_key_in_extra_fields_is_error() {
+    for key in ["model", "messages", "stream", "max_tokens"] {
+        let mut extra = serde_json::Map::new();
+        extra.insert(key.into(), serde_json::json!("x"));
+        let port = serve_once(
+            http_json_response("200 OK", &ok_chat_body("x")),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let err = chat_client(port).chat(&[], 100, extra).unwrap_err();
+        assert_eq!(err.kind, ProviderErrorKind::BadResponse, "key={key}");
+    }
+}
+
+#[test]
+fn chat_max_tokens_in_payload() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let (connection, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(connection);
+        let mut len = 0;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = value.trim().parse().unwrap();
+            }
+        }
+        let mut body_bytes = vec![0; len];
+        reader.read_exact(&mut body_bytes).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["max_tokens"], 200);
+        reader
+            .get_mut()
+            .write_all(&http_json_response("200 OK", &ok_chat_body("OK")))
+            .unwrap();
+    });
+    let resp = chat_client(port).chat(&[], 200, chat_extra()).unwrap();
+    assert_eq!(resp.text, "OK");
+    server.join().unwrap();
+}
+
+#[test]
+fn chat_connection_reset_gives_outcome_unknown() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut connection, _) = listener.accept().unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = [0; 4096];
+        let _ = connection.read(&mut request);
+        // Send partial header then close.
+        let _ = connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 99999\r\nConnection: close\r\n\r\n");
+        // Close without sending the full body.
+        drop(connection);
+    });
+    let err = chat_client(port).chat(&[], 100, chat_extra()).unwrap_err();
+    // Request was sent, body cut short -> outcome unknown.
+    assert_eq!(err.kind, ProviderErrorKind::OutcomeUnknown);
+    server.join().unwrap();
+}
+
+#[test]
+fn chat_steady_server_still_obeys_total_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut connection, _) = listener.accept().unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = [0; 4096];
+        let _ = connection.read(&mut request);
+        connection
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 99999\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        // Send one byte every 50ms to stay under per-read timeout
+        // but exceed the total deadline.
+        for _ in 0..40 {
+            if connection.write_all(b"x").is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let config = ClientConfig {
+        read_timeout: Duration::from_millis(160),
+        ..Default::default()
+    };
+    let c = LocalAiClient::new(&format!("http://127.0.0.1:{port}"), "m", config).unwrap();
+    let err = c.chat(&[], 100, chat_extra()).unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::OutcomeUnknown);
+    server.join().unwrap();
 }
