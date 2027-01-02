@@ -265,7 +265,7 @@ impl OpenAiClient {
     /// | Kind | Was the request processed? |
     /// |---|---|
     /// | [`Unavailable`](ProviderErrorKind::Unavailable) | No. It was not sent. |
-    /// | [`Refused`](ProviderErrorKind::Refused) | No. The provider rejected the request (400–405, 413, 415, 422 or 429). |
+    /// | [`Refused`](ProviderErrorKind::Refused) | No, by the meaning of the status (400–405, 413, 415, 422 or 429). This is not a promise of no charge. |
     /// | [`OutcomeUnknown`](ProviderErrorKind::OutcomeUnknown) | Possibly. It can have a cost. |
     /// | [`BadResponse`](ProviderErrorKind::BadResponse) | Probably. The reply is not a chat reply. |
     /// | [`TooLarge`](ProviderErrorKind::TooLarge) | Yes. The reply is over the byte limit. |
