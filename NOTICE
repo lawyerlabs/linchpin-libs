@@ -101,3 +101,9 @@ and optionally tokenizers 0.22.2 (Apache-2.0). See
 under MIT OR Apache-2.0. Copyright (c) 2026 LawyerLabs Inc. and the Linchpin
 contributors. Its additional dependencies are listed in
 [`crates/doc-convert/ATTRIBUTION.md`](crates/doc-convert/ATTRIBUTION.md).
+
+`linchpin-editor` contains a browser script built from Tiptap 3.35.4, ProseMirror
+and parse5 8.0.0 (all MIT). The full licences are in
+`crates/linchpin-editor/assets/THIRD-PARTY-NOTICES.txt`. Its Rust code uses
+html5ever 0.40.1 (MIT OR Apache-2.0, https://github.com/servo/html5ever). See
+[editor attribution](crates/linchpin-editor/ATTRIBUTION.md) for the full list.
