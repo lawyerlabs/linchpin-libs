@@ -37,6 +37,7 @@ ureq = { version = "3", default-features = false, features = ["json"] }
 # version that ureq already resolves.
 rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
+html5ever = { version = "=0.40.1", default-features = false }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 tokenizers = { version = "=0.22.2", default-features = false, features = ["onig"] }
 quick-xml = { version = "=0.42.0", default-features = false }

@@ -1,0 +1,36 @@
+{
+  "font-family": [
+    ["lp-font-arial", "Arial", "Arial, sans-serif"],
+    ["lp-font-georgia", "Georgia", "Georgia, serif"],
+    ["lp-font-verdana", "Verdana", "Verdana, sans-serif"],
+    ["lp-font-courier", "Courier New", "'Courier New', monospace"]
+  ],
+  "font-size": [
+    ["lp-size-12", "12", "12px"],
+    ["lp-size-14", "14", "14px"],
+    ["lp-size-16", "16", "16px"],
+    ["lp-size-18", "18", "18px"],
+    ["lp-size-24", "24", "24px"]
+  ],
+  "color": [
+    ["lp-color-black", "Black", "#1c2833"],
+    ["lp-color-grey", "Grey", "#5d6673"],
+    ["lp-color-navy", "Navy", "#1a3a5c"],
+    ["lp-color-blue", "Blue", "#0e5a96"],
+    ["lp-color-green", "Green", "#14532d"],
+    ["lp-color-brown", "Brown", "#7a4900"],
+    ["lp-color-red", "Red", "#b3261e"],
+    ["lp-color-purple", "Purple", "#5b3a8e"]
+  ],
+  "background-color": [
+    ["lp-highlight-yellow", "Yellow", "#ffe27a"],
+    ["lp-highlight-green", "Green", "#c8ebcf"],
+    ["lp-highlight-blue", "Blue", "#cfe3f7"]
+  ],
+  "text-align": [
+    ["lp-align-left", "Left", "left"],
+    ["lp-align-center", "Centre", "center"],
+    ["lp-align-right", "Right", "right"],
+    ["lp-align-justify", "Justify", "justify"]
+  ]
+}
