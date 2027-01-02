@@ -21,3 +21,6 @@ test('empty elements have no text', () => {
   assert.equal(hasText('<p></p><table><tbody></tbody></table>'), false)
   assert.equal(hasText('<p>a</p>'), true)
 })
+test('broken surrogate pairs do not stop the cleaner', () => {
+  assert.match(sanitizeHtml('<p>a\uDC00\uDC00b</p>'), /^<p>a.*b<\/p>$/)
+})

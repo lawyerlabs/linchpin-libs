@@ -78,8 +78,9 @@ The editor element dispatches `lp-editor-change` after each change.
 `package-lock.json`, and tests the browser cleaner. `cargo test` and
 `assets/sanitize.test.mjs` run the same cases from `tests/sanitize-cases.json`
 on the two cleaners. `assets/browser.test.mjs` runs the example page in Chrome
-under a strict CSP; the command is at the top of the file. CI runs only the
-Rust tests.
+under a strict CSP; the command is at the top of the file. CI runs all of
+them, checks that `editor.js` matches its source, and looks for known
+advisories in the packages.
 
 **Not tested:** paste from the real Word, Excel and Google Docs apps, and
 browsers other than Chrome. The clipboard tests use simulated content.
