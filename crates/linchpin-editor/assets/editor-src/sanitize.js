@@ -45,6 +45,98 @@ function fromStyle(property, value) {
   return wanted === null ? undefined : allowlist[property].find(([, , css]) => normalize(property, css) === wanted)?.[0]
 }
 
+// Values that a browser accepts. It ignores a declaration with another value.
+const DISPLAY = new Set(('none block inline inline-block flex inline-flex grid inline-grid table inline-table '
+  + 'table-row-group table-header-group table-footer-group table-row table-cell table-column-group table-column table-caption '
+  + 'list-item contents flow flow-root ruby ruby-text math -webkit-box -webkit-inline-box -webkit-flex -webkit-inline-flex inherit initial unset revert revert-layer').split(' '))
+const VISIBILITY = new Set('visible hidden collapse inherit initial unset revert revert-layer'.split(' '))
+
+const OUTER = new Set(['block', 'inline'])
+const INNER = new Set('flow flow-root table flex grid ruby math'.split(' '))
+
+const CLOSERS = { '(': ')', '[': ']', '{': '}' }
+// True for the name `url`, and not for `curl`, `#url` or `@url`.
+const endsWithUrl = last4 => /^(?:|[^a-z0-9_#@\\\u{80}-\u{10ffff}-])url$/iu.test(last4)
+
+/** Splits at each `;` that is not in quotes, brackets or an address. A comment
+ * is a space. */
+function splitStyle(raw) {
+  const style = raw.replace(/\r\n?|\f/g, '\n')
+  const parts = []
+  let part = ''
+  // The characters that close the open quote, and the open brackets.
+  let quote = ''
+  const closers = []
+  let inAddress = false
+  for (let i = 0; i < style.length; i++) {
+    const c = style[i]
+    if (c === '\\') { part += c + (style[++i] ?? ''); continue }
+    if (inAddress) inAddress = c !== ')'
+    // A line break ends a string that is not complete.
+    else if (quote) { if (c === quote || c === '\n') quote = '' }
+    else if (c === '/' && style[i + 1] === '*') {
+      const end = style.indexOf('*/', i + 2)
+      i = end < 0 ? style.length : end + 1
+      part += ' '
+      continue
+    } else if (c === ';' && !closers.length) { parts.push(part); part = ''; continue }
+    else if (c === '"' || c === "'") quote = c
+    else if (c === '(' && endsWithUrl(style.slice(Math.max(0, i - 4), i))) {
+      part += c
+      while (i + 1 < style.length && CSS_SPACE.includes(style[i + 1])) part += style[++i]
+      // An address without quotes has no strings or comments.
+      if (style[i + 1] === '"' || style[i + 1] === "'") closers.push(')')
+      else inAddress = true
+      continue
+    } else if (CLOSERS[c]) closers.push(CLOSERS[c])
+    else if (c === closers.at(-1)) closers.pop()
+    part += c
+  }
+  parts.push(part)
+  return parts
+}
+
+const CSS_SPACE = ' \t\n\r\f'
+function trimCss(s) {
+  let start = 0
+  let end = s.length
+  while (start < end && CSS_SPACE.includes(s[start])) start++
+  while (end > start && CSS_SPACE.includes(s[end - 1])) end--
+  return s.slice(start, end)
+}
+const cleanPart = s => trimCss(s).replace(/[A-Z]/g, c => c.toLowerCase())
+const declarations = style => splitStyle(style).filter(d => d.includes(':'))
+  .map(d => [cleanPart(d.slice(0, d.indexOf(':'))), cleanPart(d.slice(d.indexOf(':') + 1))])
+
+/** The value that a browser uses: the last valid one, but !important wins. */
+function winningStyle(styles, property, valid) {
+  const known = styles.filter(([key]) => key === property)
+    .map(([, value]) => {
+      const start = value.endsWith('important') ? trimCss(value.slice(0, -9)) : ''
+      return start.endsWith('!') ? [trimCss(start.slice(0, -1)), true] : [value, false]
+    })
+    .filter(([value]) => {
+      const words = value.split(/[ \t\n\r\f]/).filter(Boolean)
+      if (words.length === 1) return valid.has(words[0])
+      // For example `inline flex`, in either order.
+      const [a, b] = words
+      return property === 'display' && words.length === 2 && (OUTER.has(a) && INNER.has(b) || OUTER.has(b) && INNER.has(a))
+    })
+  return (known.findLast(([, important]) => important) ?? known.at(-1))?.[0] ?? ''
+}
+
+/** True when the source shows neither the element nor its content. Its text
+ * would become visible. `mso-hide:all` alone hides text in Outlook only, so
+ * that text stays. */
+const isRemoved = (attrs, styles) => attrs.has('hidden') || winningStyle(styles, 'display', DISPLAY) === 'none'
+
+/** Content takes over `visibility`, and can make itself visible again. */
+function isInvisible(styles, parent) {
+  const value = winningStyle(styles, 'visibility', VISIBILITY)
+  if (value === 'hidden' || value === 'collapse') return true
+  return value === 'visible' || value === 'initial' ? false : parent
+}
+
 const escapeHtml = s => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/'/g, '&#39;')
 
 function outputTags(tag, styles) {
@@ -116,14 +208,15 @@ const spacedText = (escaped, spaceIsLost) => escaped.replace(/\t/g, '    ').repl
 
 function serialize(root) {
   let out = ''
-  const steps = root.childNodes.map(node => [node, false]).reverse()
+  const steps = root.childNodes.map(node => [node, false, false]).reverse()
   let depth = 0
   // A single space is lost at the start of a line, or after another space.
   let spaceIsLost = true
   while (steps.length) {
-    const [node, outer] = steps.pop()
+    const [node, outer, parentInvisible] = steps.pop()
     if (typeof node === 'string') { out += `</${node}>`; depth--; spaceIsLost ||= !INLINE.has(node); continue }
     if (node.nodeName === '#text') {
+      if (parentInvisible) continue
       const escaped = escapeHtml(node.value)
       const text = outer ? spacedText(escaped, spaceIsLost) : escaped
       if (text) spaceIsLost = text.endsWith(' ') || text.endsWith('<br>')
@@ -132,11 +225,15 @@ function serialize(root) {
     }
     const tag = node.tagName
     if (!tag || node.namespaceURI !== HTML || DROPPED.has(tag)) continue
-    if (tag === 'br') { out += '<br>'; spaceIsLost = true; continue }
     const attrs = new Map(node.attrs.map(a => [a.name, a.value]))
-    const styles = (attrs.get('style') ?? '').split(';').filter(d => d.includes(':'))
-      .map(d => [d.slice(0, d.indexOf(':')), d.slice(d.indexOf(':') + 1)].map(s => s.trim().toLowerCase()))
-    if (depth < MAX_DEPTH) {
+    const styles = declarations(attrs.get('style') ?? '')
+    if (isRemoved(attrs, styles)) continue
+    const invisible = isInvisible(styles, parentInvisible)
+    if (tag === 'br') {
+      if (!invisible) { out += '<br>'; spaceIsLost = true }
+      continue
+    }
+    if (depth < MAX_DEPTH && !invisible) {
       for (const name of outputTags(tag, styles)) {
         out += tag === 'span' && name !== 'span' ? `<${name}>` : openTag(name, attrs, styles)
         steps.push([name, false])
@@ -146,7 +243,7 @@ function serialize(root) {
     }
     const space = styles.findLast(([key]) => key === 'white-space')?.[1]
     const spaced = space ? ['pre', 'pre-wrap', 'break-spaces'].includes(space) : outer || tag === 'pre'
-    for (let i = node.childNodes.length - 1; i >= 0; i--) steps.push([node.childNodes[i], spaced])
+    for (let i = node.childNodes.length - 1; i >= 0; i--) steps.push([node.childNodes[i], spaced, invisible])
   }
   return out
 }

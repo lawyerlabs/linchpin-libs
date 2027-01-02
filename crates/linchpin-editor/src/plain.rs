@@ -3,8 +3,8 @@
 use crate::dom::{Data, Dom};
 
 /// One line for each block, `- ` or `1. ` for list items, and a tab between
-/// table cells. A link keeps its address in brackets when the text does not
-/// show it. As in a browser or an email, a `<br>` at the very end of a block
+/// table cells. A link keeps its address in brackets when it differs
+/// from the text. As in a browser or an email, a `<br>` at the very end of a block
 /// does not show an extra line. Saved HTML has a limited depth.
 pub(crate) fn to_plain_text(saved: &str) -> String {
     let dom = Dom::parse(saved);
@@ -88,9 +88,8 @@ fn write(dom: &Dom, nodes: &[usize], out: &mut String) {
                 let text = inner();
                 out.push_str(&text);
                 if let Some(href) = attrs.get("href") {
-                    let shown = text.trim();
                     let address = href.trim_start_matches("mailto:");
-                    if shown.trim_end_matches('/') != address.trim_end_matches('/') {
+                    if text.trim() != address {
                         out.push_str(&format!(" ({address})"));
                     }
                 }

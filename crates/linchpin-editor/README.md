@@ -48,6 +48,13 @@ Put `editor_html` in a form. Serve `EDITOR_JS`, `EDITOR_CSS` and
   More. Widths of the toolbar: 780 px for all tools, 460 px for a side panel,
   and a phone set below that. These widths are larger on a touch screen. A touch screen gets 44 px buttons.
 - `Tools::Basic` has bold, italic, bulleted list and link.
+- Both cleaners drop text that the source hides: `hidden`, `display:none`
+  and `visibility:hidden`. `mso-hide:all` alone hides text in Outlook only, so
+  that text stays. They read comments, quotes, `!important` and values that are
+  not valid, but not CSS escapes,
+  rules such as `@media`, or style sheets.
+- The plain text writes the address of a link after its text, unless the two
+  are the same.
 - Show saved HTML in an element with the class `lp-content`.
 - The stylesheet reads the host tokens (for example `--surface-canvas` and
   `--line-focus`) and has light and dark fallbacks. The page stays white in

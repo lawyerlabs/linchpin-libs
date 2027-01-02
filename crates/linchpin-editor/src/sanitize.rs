@@ -2,7 +2,8 @@
 //!
 //! An HTML5 parser reads the input. Only known tags, a few checked
 //! attributes and the allowlist classes are written again. Text is never
-//! removed, except the content of script, style and similar elements.
+//! removed, except hidden text and the content of script, style and similar
+//! elements.
 
 use crate::allowlist::{GROUPS, Group, digits, is_safe_url};
 use crate::dom::{Attrs, Data, Dom};
@@ -50,8 +51,9 @@ pub(crate) fn to_email_html(saved: &str) -> String {
 
 fn serialize(dom: &Dom, output: Output) -> String {
     enum Step {
-        /// A node, and whether its spaces and line breaks count.
-        Node(usize, bool),
+        /// A node, whether its spaces and line breaks count, and whether the
+        /// source makes it invisible.
+        Node(usize, bool, bool),
         Close(&'static str),
     }
     let mut out = String::new();
@@ -63,11 +65,11 @@ fn serialize(dom: &Dom, output: Output) -> String {
         .top()
         .iter()
         .rev()
-        .map(|&id| Step::Node(id, false))
+        .map(|&id| Step::Node(id, false, false))
         .collect();
     while let Some(step) = steps.pop() {
-        let (id, spaced) = match step {
-            Step::Node(id, spaced) => (id, spaced),
+        let (id, spaced, invisible) = match step {
+            Step::Node(id, spaced, invisible) => (id, spaced, invisible),
             Step::Close(tag) => {
                 depth -= 1;
                 out.push_str(&format!("</{tag}>"));
@@ -77,6 +79,7 @@ fn serialize(dom: &Dom, output: Output) -> String {
         };
         let node = dom.node(id);
         let attrs = match &node.data {
+            Data::Text(_) if invisible => continue,
             Data::Text(text) => {
                 let text = html_escape(text);
                 let text = if spaced {
@@ -96,12 +99,18 @@ fn serialize(dom: &Dom, output: Output) -> String {
         let Some(source) = node.tag().filter(|tag| !DROPPED.contains(tag)) else {
             continue;
         };
-        if source == "br" {
-            out.push_str("<br>");
-            space_is_lost = true;
+        if is_removed(attrs) {
             continue;
         }
-        if depth < MAX_DEPTH {
+        let invisible = is_invisible(attrs, invisible);
+        if source == "br" {
+            if !invisible {
+                out.push_str("<br>");
+                space_is_lost = true;
+            }
+            continue;
+        }
+        if depth < MAX_DEPTH && !invisible {
             for tag in output_tags(source, attrs) {
                 out.push_str(&open_tag(tag, source, attrs, output));
                 steps.push(Step::Close(tag));
@@ -118,7 +127,12 @@ fn serialize(dom: &Dom, output: Output) -> String {
             "" => spaced || source == "pre",
             _ => false,
         };
-        steps.extend(node.children.iter().rev().map(|&id| Step::Node(id, spaced)));
+        steps.extend(
+            node.children
+                .iter()
+                .rev()
+                .map(|&id| Step::Node(id, spaced, invisible)),
+        );
     }
     out
 }
@@ -139,6 +153,61 @@ pub(crate) fn spaced_text(escaped: &str, space_is_lost: bool) -> String {
         })
         .collect::<Vec<_>>()
         .join("<br>")
+}
+
+/// Values that a browser accepts. It ignores a declaration with another value.
+const DISPLAY: &str = "none block inline inline-block flex inline-flex grid inline-grid table inline-table \
+    table-row-group table-header-group table-footer-group table-row table-cell table-column-group table-column table-caption \
+    list-item contents flow flow-root ruby ruby-text math -webkit-box -webkit-inline-box -webkit-flex -webkit-inline-flex \
+    inherit initial unset revert revert-layer";
+const VISIBILITY: &str = "visible hidden collapse inherit initial unset revert revert-layer";
+
+/// True when the source shows neither the element nor its content. Its
+/// attributes do not stay, so its text would become visible. `mso-hide:all`
+/// alone hides text in Outlook only, so that text stays.
+fn is_removed(attrs: &Attrs) -> bool {
+    attrs.get("hidden").is_some() || winning_style(attrs, "display", DISPLAY) == "none"
+}
+
+/// Content takes over `visibility`, and can make itself visible again.
+fn is_invisible(attrs: &Attrs, parent: bool) -> bool {
+    match winning_style(attrs, "visibility", VISIBILITY).as_str() {
+        "hidden" | "collapse" => true,
+        "visible" | "initial" => false,
+        _ => parent,
+    }
+}
+
+const OUTER: &str = "block inline";
+const INNER: &str = "flow flow-root table flex grid ruby math";
+
+fn is_one_of(word: &str, list: &str) -> bool {
+    list.split_ascii_whitespace().any(|known| known == word)
+}
+
+/// The value that a browser uses: the last valid one, but `!important` wins.
+fn winning_style(attrs: &Attrs, property: &str, valid: &str) -> String {
+    let mut winner = (String::new(), false);
+    for (_, value) in declarations(attrs).filter(|(key, _)| key == property) {
+        let important = value
+            .strip_suffix("important")
+            .and_then(|rest| rest.trim_end_matches(CSS_SPACE).strip_suffix('!'));
+        let value = important.unwrap_or(&value).trim_end_matches(CSS_SPACE);
+        let words: Vec<&str> = value.split(CSS_SPACE).filter(|w| !w.is_empty()).collect();
+        let known = match words[..] {
+            [word] => is_one_of(word, valid),
+            // For example `inline flex`, in either order.
+            [a, b] if property == "display" => {
+                is_one_of(a, OUTER) && is_one_of(b, INNER)
+                    || is_one_of(b, OUTER) && is_one_of(a, INNER)
+            }
+            _ => false,
+        };
+        if known && (important.is_some() || !winner.1) {
+            winner = (value.to_string(), important.is_some());
+        }
+    }
+    winner.0
 }
 
 /// The last value of a style property, or an empty string.
@@ -282,18 +351,96 @@ fn chosen(group: &Group, attrs: &Attrs) -> Option<&'static crate::allowlist::Cho
         })
 }
 
+const CSS_SPACE: [char; 5] = [' ', '\t', '\n', '\r', '\u{c}'];
+
+/// The names and values of the `style` attribute, in lower case.
 fn declarations(attrs: &Attrs) -> impl Iterator<Item = (String, String)> {
-    attrs
-        .get("style")
-        .unwrap_or_default()
-        .split(';')
-        .filter_map(|declaration| declaration.split_once(':'))
-        .map(|(key, value)| {
-            (
-                key.trim().to_ascii_lowercase(),
-                value.trim().to_ascii_lowercase(),
-            )
+    split_style(attrs.get("style").unwrap_or_default())
+        .into_iter()
+        .filter_map(|declaration| {
+            let (key, value) = declaration.split_once(':')?;
+            let clean = |part: &str| part.trim_matches(CSS_SPACE).to_ascii_lowercase();
+            Some((clean(key), clean(value)))
         })
+}
+
+/// Splits at each `;` that is not in quotes, brackets or an address. A comment
+/// is a space.
+fn split_style(style: &str) -> Vec<String> {
+    let style = style.replace("\r\n", "\n").replace(['\r', '\u{c}'], "\n");
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    // The characters that close the open quote, and the open brackets.
+    let mut quote = None;
+    let mut closers = Vec::new();
+    let mut in_address = false;
+    let mut chars = style.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            part.push(c);
+            part.extend(chars.next());
+            continue;
+        }
+        if in_address {
+            in_address = c != ')';
+        } else if quote.is_some() {
+            // A line break ends a string that is not complete.
+            if quote == Some(c) || c == '\n' {
+                quote = None;
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut last = ' ';
+            for c in chars.by_ref() {
+                if last == '*' && c == '/' {
+                    break;
+                }
+                last = c;
+            }
+            part.push(' ');
+            continue;
+        } else if c == ';' && closers.is_empty() {
+            parts.push(std::mem::take(&mut part));
+            continue;
+        } else {
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '(' if ends_with_url(&part) => {
+                    part.push(c);
+                    while let Some(space) = chars.next_if(|c| CSS_SPACE.contains(c)) {
+                        part.push(space);
+                    }
+                    // An address without quotes has no strings or comments.
+                    if matches!(chars.peek(), Some('"' | '\'')) {
+                        closers.push(')');
+                    } else {
+                        in_address = true;
+                    }
+                    continue;
+                }
+                '(' => closers.push(')'),
+                '[' => closers.push(']'),
+                '{' => closers.push('}'),
+                _ if closers.last() == Some(&c) => {
+                    closers.pop();
+                }
+                _ => {}
+            }
+        }
+        part.push(c);
+    }
+    parts.push(part);
+    parts
+}
+
+/// True for the name `url`, and not for `curl`, `#url` or `@url`.
+fn ends_with_url(part: &str) -> bool {
+    let mut last = part.chars().rev();
+    let name = [last.next(), last.next(), last.next()].map(|c| c.map(|c| c.to_ascii_lowercase()));
+    name == [Some('l'), Some('r'), Some('u')]
+        && !last
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || "-_#@\\".contains(c) || !c.is_ascii())
 }
 
 fn push_number(out: &mut String, attrs: &Attrs, name: &str, min: u32, max: u32) {

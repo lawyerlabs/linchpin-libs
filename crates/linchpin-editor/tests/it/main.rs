@@ -132,7 +132,11 @@ fn plain_text_keeps_the_structure() {
         ),
         (
             "<p><a href='https://example.test/q'>Quote</a> <a href='https://example.test/'>https://example.test</a></p>",
-            "Quote (https://example.test/q) https://example.test",
+            "Quote (https://example.test/q) https://example.test (https://example.test/)",
+        ),
+        (
+            "<p><a href='https://example.test/a'>https://example.test/a/</a> <a href='https://example.test/b/'> https://example.test/b/ </a><a href='mailto:a@example.test'>a@example.test</a></p>",
+            "https://example.test/a/ (https://example.test/a)  https://example.test/b/ a@example.test",
         ),
         ("<div>\n  <p>A\n  b</p>\n  <p>C</p>\n</div>", "A b\nC"),
         ("<p>First<br><br></p><p>Next</p>", "First\n\nNext"),
