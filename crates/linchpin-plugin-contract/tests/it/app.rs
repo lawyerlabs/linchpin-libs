@@ -198,7 +198,7 @@ fn signed_assistant_identity_fixes_placement_and_requires_exact_approval() {
 
 /// The shared vectors have one valid app. This one signs its own manifests with a test key.
 #[test]
-fn finance_and_time_are_known_apps_with_their_own_ids() {
+fn each_app_is_known_with_its_own_id() {
     use ring::signature::{Ed25519KeyPair, KeyPair};
     let key = Ed25519KeyPair::from_seed_unchecked(&[0x46; 32]).unwrap();
     let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
@@ -215,6 +215,7 @@ fn finance_and_time_are_known_apps_with_their_own_ids() {
     for (app, name, id) in [
         (AppPlugin::Finance, "finance", "linchpin.finance"),
         (AppPlugin::Time, "time", "linchpin.time"),
+        (AppPlugin::Practice, "practice", "linchpin.practice"),
     ] {
         let manifest = verify(id, name).unwrap();
         assert_eq!((manifest.app(), manifest.id()), (app, id));
