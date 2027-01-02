@@ -217,6 +217,28 @@ describe('editor', { concurrency: 4 }, () => {
     assert.match(await note(), /too complex/)
   }))
 
+  test('the text cannot grow past the size that the server accepts', () => open('', async ({ page, html, paste }) => {
+    const note = () => page.$eval('#message .lp-editor-note', e => e.textContent)
+    // Each item becomes two elements in the editor.
+    await paste(`<ul>${'<li>x</li>'.repeat(10000)}</ul>`, 'x')
+    assert.match(await note(), /too long/)
+    assert.equal(await html(), '<p></p>')
+    await paste(`<ul>${'<li>x</li>'.repeat(9900)}</ul>`, 'x')
+    assert.equal(await note(), '')
+    const first = await html()
+    assert.equal(first.match(/<li>/g).length, 9900)
+    await paste('<p>y</p>'.repeat(500), 'y')
+    assert.match(await note(), /too long/)
+    assert.equal(await html(), first)
+    // Formatting adds elements too.
+    await page.$eval(SEEN, e => e.editor.commands.selectAll())
+    await page.click('#message .lp-tool-bold')
+    assert.match(await note(), /too long/)
+    assert.equal(await html(), first)
+    // The example page opens the text with the server code.
+    assert.match(host(first).toString(), /message_html/)
+  }))
+
   test('spaces and rows stay after save and reopen', () => open('', async ({ page, html, paste }) => {
     await paste('<pre> Account  Debit\nTrust     100</pre>', 'x')
     await page.$eval(SEEN, e => e.editor.view.focus())

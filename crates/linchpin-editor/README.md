@@ -39,7 +39,8 @@ Put `editor_html` in a form. Serve `EDITOR_JS`, `EDITOR_CSS` and
 - Limit the request size in the host, as for any form. HTML that is nested more
   than about 200 levels, or makes more than 20,000 elements, gives the error
   `TooComplex`. Show the person a message and keep their text in the form. The
-  editor uses the plain copy for such a paste, or shows a message.
+  editor uses the plain copy for such a paste, or shows a message. It also
+  refuses a change that makes the text larger than the server accepts.
 - The browser sends one field: the rich field when the script runs, and the
   plain field when it does not. `EditorDocument::from_form` reads both. A save
   without the script replaces the formatted text with plain text.

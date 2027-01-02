@@ -8,7 +8,7 @@ import { TableRow } from '@tiptap/extension-table-row'
 import { TableCell } from '@tiptap/extension-table-cell'
 import { TableHeader } from '@tiptap/extension-table-header'
 import allowlist from './allowlist.json'
-import { hasText, isSafeUrl, sanitizeHtml, sanitizeSaved } from './sanitize.js'
+import { MAX_ELEMENTS, hasText, isSafeUrl, sanitizeHtml, sanitizeSaved } from './sanitize.js'
 
 // Content that reaches the editor is cleaned first, so a class is enough to
 // read it back. Nothing here writes a style attribute.
@@ -76,6 +76,30 @@ const HostMarks = Extension.create({
   })],
 })
 
+// The server refuses a document with too many elements, so the editor does
+// not let the text grow past that size. The parsers add a few of their own.
+const countElements = doc => {
+  let elements = 10
+  doc.descendants(node => { elements += node.isText ? node.marks.length : node.type.name === 'table' ? 2 : 1 })
+  return elements
+}
+const SizeLimit = Extension.create({
+  name: 'lpSizeLimit',
+  addOptions: () => ({ onRefuse() {} }),
+  addProseMirrorPlugins() {
+    return [new Plugin({
+      filterTransaction: (tr, state) => {
+        if (!tr.docChanged) return true
+        const count = countElements(tr.doc)
+        if (count <= MAX_ELEMENTS || count <= countElements(state.doc)) return true
+        this.options.onRefuse()
+        return false
+      },
+    })]
+  },
+})
+const TOO_LONG = 'The text is too long for this editor. The last change was not made.'
+const TOO_LONG_TO_SAVE = 'This text is too long to save. Remove some of it first.'
 const TOO_COMPLEX = 'This content is too complex to paste. Paste it as plain text.'
 
 function start(root) {
@@ -103,6 +127,7 @@ function start(root) {
       }),
       ...Object.entries({ lpFont: 'font-family', lpSize: 'font-size', lpColor: 'color', lpHighlight: 'background-color' }).map(([name, property]) => valueMark(name, property)),
       Align, ClassTable, TableRow, cell(TableCell, 'td', 'lp-td'), cell(TableHeader, 'th', 'lp-th'), HostMarks,
+      SizeLimit.configure({ onRefuse: () => { note.textContent = TOO_LONG } }),
     ],
     editorProps: {
       attributes: { role: 'textbox', 'aria-multiline': 'true', 'aria-label': plain.getAttribute('aria-label') },
@@ -348,6 +373,8 @@ function start(root) {
     for (const button of all('[data-action="link-remove"]')) button.hidden = !editor.isActive('link')
     for (const button of all('.lp-editor-toolbar [data-menu="link"]')) button.classList.toggle('is-on', editor.isActive('link'))
   }
+
+  if (countElements(editor.state.doc) > MAX_ELEMENTS) note.textContent = TOO_LONG_TO_SAVE
 
   // From here the rich field is sent, and the plain field is not.
   rich.value = savedHtml()
