@@ -37,7 +37,7 @@ Put `editor_html` in a form. Serve `EDITOR_JS`, `EDITOR_CSS` and
 `defer`. `examples/host.rs` prints a full page.
 
 - Limit the request size in the host, as for any form. HTML that is nested more
-  than about 200 levels, or makes more than 200,000 elements, gives the error
+  than about 200 levels, or makes more than 20,000 elements, gives the error
   `TooComplex`. Show the person a message and keep their text in the form. The
   editor uses the plain copy for such a paste, or shows a message.
 - The browser sends one field: the rich field when the script runs, and the

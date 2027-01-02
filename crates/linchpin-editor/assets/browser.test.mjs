@@ -256,11 +256,20 @@ describe('editor', { concurrency: 4 }, () => {
       }
       await page.keyboard.press('Escape')
     }
+    // The menu follows the toolbar when the page scrolls.
+    await page.evaluate(() => { document.body.style.minHeight = '1600px' })
+    await tool('table')
+    await page.evaluate(() => new Promise(done => { scrollTo(0, 350); requestAnimationFrame(() => requestAnimationFrame(done)) }))
+    const moved = await page.$eval('#message-table', e => { const r = e.getBoundingClientRect(); return [scrollY - 300, r.top, innerHeight - r.bottom] })
+    assert.ok(moved.every(n => n >= 0), `after scroll ${moved}`)
+    await page.keyboard.press('Escape')
+    await page.evaluate(() => scrollTo(0, 0))
     // A short, narrow view: the menu scrolls inside the room that is left.
     await page.setViewport({ width: 272, height: 260, hasTouch: true, isMobile: true })
     await page.$eval('form', e => { e.style.marginTop = '110px' })
     await tool('more')
     await page.click('#message-more [data-menu="table"]')
+    await page.waitForFunction(() => document.querySelector('#message-table').getBoundingClientRect().bottom <= innerHeight, { timeout: 3000 })
     const small = await page.$eval('#message-table', e => { const r = e.getBoundingClientRect(); return [r.top, innerHeight - r.bottom, e.clientWidth - e.scrollWidth, r.height - 44] })
     assert.ok(small.every(n => n >= 0), `${small}`)
   }, { width: 390, touch: true }))

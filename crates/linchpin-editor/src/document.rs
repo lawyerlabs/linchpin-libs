@@ -4,7 +4,7 @@ use crate::plain::to_plain_text;
 use crate::sanitize::{sanitize_html, spaced_text, to_email_html};
 use linchpin_html::html_escape;
 
-/// The HTML is nested more than about 200 levels, or makes more than 200,000
+/// The HTML is nested more than about 200 levels, or makes more than 20,000
 /// elements. Cleaning it could take too much time and memory. No part of it
 /// is kept, because a guess at its text could show hidden content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,16 +30,16 @@ impl EditorDocument {
     }
 
     /// One paragraph for each line. `plain_text` gives the same lines back.
-    pub fn from_plain_text(text: &str) -> Self {
+    pub fn from_plain_text(text: &str) -> Result<Self, TooComplex> {
         if text.is_empty() {
-            return Self::default();
+            return Ok(Self::default());
         }
-        let saved_html = text
+        let html: String = text
             .split('\n')
             .map(|line| line.trim_end_matches('\r').replace(['\r', '\0'], " "))
             .map(|line| format!("<p>{}</p>", spaced_text(&html_escape(&line), true)))
             .collect();
-        Self { saved_html }
+        Self::new(&html)
     }
 
     /// Read a submitted form. The browser sends the rich field when the
@@ -50,7 +50,7 @@ impl EditorDocument {
     ) -> Result<Self, TooComplex> {
         match rich_html {
             Some(html) => Self::new(html),
-            None => Ok(Self::from_plain_text(plain_text.unwrap_or_default())),
+            None => Self::from_plain_text(plain_text.unwrap_or_default()),
         }
     }
 

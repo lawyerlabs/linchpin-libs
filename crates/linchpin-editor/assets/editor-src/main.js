@@ -185,6 +185,8 @@ function start(root) {
     menu.style.left = `${Math.max(0, Math.min(left, bar.clientWidth - menu.offsetWidth))}px`
   }
   for (const type of ['resize', 'scroll']) window.visualViewport?.addEventListener(type, placeMenu)
+  // The page or a panel around the editor can scroll under an open menu.
+  document.addEventListener('scroll', event => { if (!bar.contains(event.target)) placeMenu() }, true)
   const focusable = el => [...el.querySelectorAll('button, input')].filter(visible)
 
   // --- Link form ---

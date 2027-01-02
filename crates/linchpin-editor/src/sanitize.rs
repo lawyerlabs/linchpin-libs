@@ -35,7 +35,9 @@ pub(crate) fn sanitize_html(input: &str) -> Option<String> {
     // Removing a tag can change how the rest nests. The second pass writes
     // the form that a browser would read back.
     let first = serialize(&Dom::parse_untrusted(input)?, Output::Saved);
-    Some(serialize(&Dom::parse(&first), Output::Saved))
+    // One element can become more than one, so the limit applies again. A
+    // document that was accepted can then always be opened again.
+    Some(serialize(&Dom::parse_untrusted(&first)?, Output::Saved))
 }
 
 /// Email HTML with inline styles and no classes, from saved HTML.

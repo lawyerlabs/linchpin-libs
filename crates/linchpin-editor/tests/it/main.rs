@@ -67,13 +67,26 @@ fn too_complex_input_is_refused() {
                 let html = case[0].as_str().unwrap().repeat(count) + case[2].as_str().unwrap();
                 let accepted = EditorDocument::new(&html);
                 assert_eq!(accepted.is_ok(), case[3].as_bool().unwrap(), "{case}");
-                if let Some(document) = accepted.ok().filter(|_| count < 1_000) {
+                if let Ok(document) = accepted {
+                    // An accepted document can always be opened again.
+                    let again = EditorDocument::new(document.saved_html());
+                    assert_eq!(again.as_ref(), Ok(&document), "{case}");
+                    if document.saved_html().is_empty() || !html.contains('x') {
+                        return;
+                    }
                     assert!(document.email_html().contains('x'));
                     assert!(document.plain_text().contains('x'));
                 }
             });
         }
     });
+    for (lines, accepted) in [(19_997, true), (19_998, false)] {
+        let plain = EditorDocument::from_form(None, Some(&"x\n".repeat(lines)));
+        assert_eq!(plain.is_ok(), accepted, "{lines} lines");
+        if let Ok(document) = plain {
+            assert_eq!(EditorDocument::new(document.saved_html()), Ok(document));
+        }
+    }
     // Each paragraph opens all the unclosed tags again.
     let open: String = (0..150).map(|n| format!("<b id={n}>")).collect();
     let html = format!("<p>{open}{}", "<p>x".repeat(50_000));
@@ -142,7 +155,7 @@ fn a_form_gives_one_document() {
     );
     assert_eq!(plain.plain_text(), "1 < 2 & <b>\n\nend");
     for text in ["A\n", "A\n\n", "\n\nA", "a   b\n  c", " a\n b", "\n"] {
-        let saved = EditorDocument::from_plain_text(text);
+        let saved = EditorDocument::from_plain_text(text).unwrap();
         assert_eq!(saved.plain_text(), text);
         assert_eq!(document(saved.saved_html()), saved);
     }

@@ -6,7 +6,7 @@ import allowlist from './allowlist.json'
 const MAX_DEPTH = 48
 // The same limits as src/dom.rs, on elements and not on text.
 const MAX_PARSE_DEPTH = 200
-const MAX_ELEMENTS = 200000
+const MAX_ELEMENTS = 20000
 const HTML = 'http://www.w3.org/1999/xhtml'
 const DROPPED = new Set(['script', 'style', 'iframe', 'object', 'embed', 'template', 'textarea', 'select', 'title', 'xmp', 'noembed', 'noframes', 'noscript'])
 const SAME = new Set(['a', 'p', 'h1', 'h2', 'h3', 'ul', 'ol', 'li', 'blockquote', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td'])
@@ -151,13 +151,11 @@ function serialize(root) {
   return out
 }
 
-const again = html => serialize(parseFragment(body, html))
-
 /** Cleans HTML. Throws when it is too complex. */
-export const sanitizeHtml = html => again(serialize(parseUntrusted(html)))
+export const sanitizeHtml = html => serialize(parseUntrusted(serialize(parseUntrusted(html))))
 
 /** Cleans HTML that the server already cleaned. */
-export const sanitizeSaved = html => again(html)
+export const sanitizeSaved = html => serialize(parseFragment(body, html))
 
 /** True when cleaned HTML shows something, and not only empty elements. */
 export const hasText = clean => clean.replace(/<[^>]*>/g, '').trim() !== ''

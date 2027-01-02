@@ -14,7 +14,7 @@ for (const [name, input, expected] of cases) {
 for (const [open, count, end, accepted] of JSON.parse(readFileSync(new URL('../tests/limit-cases.json', import.meta.url)))) {
   test(`${open} ${count} times`, () => {
     const clean = () => sanitizeHtml(open.repeat(count) + end)
-    if (accepted) clean(); else assert.throws(clean, /too complex/)
+    if (accepted) assert.equal(sanitizeHtml(clean()), clean()); else assert.throws(clean, /too complex/)
   })
 }
 test('empty elements have no text', () => {

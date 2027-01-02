@@ -13,7 +13,7 @@ use std::rc::Rc;
 /// Limits on elements, not on text. The browser cleaner has the same limits,
 /// and `tests/limit-cases.json` checks both.
 const MAX_DEPTH: usize = 200;
-const MAX_ELEMENTS: usize = 200_000;
+const MAX_ELEMENTS: usize = 20_000;
 /// The limits are checked after each part of this many bytes.
 const CHUNK: usize = 1024;
 
